@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed } from 'vue'
 import type { Publication } from '../../publication'
+import { exportWarningAdvice } from '../catalog/exportWarnings'
 import { useI18n } from '../i18n'
 const props = defineProps<{ job: Publication }>()
 const { locale } = useI18n()
@@ -26,7 +27,7 @@ const configFiles = computed(() => props.job.files.filter(f => !reportFiles.valu
       <span v-if="job.base_sha" class="muted tiny"> @ {{ job.base_sha.slice(0, 12) }}</span></p>
     <p>{{ text('变更', 'Changes') }}：{{ text(`${configFiles.length} 个配置文件，${reportFiles.length} 个报告文件`, `${configFiles.length} configuration files, ${reportFiles.length} report files`) }}</p>
     <el-alert v-if="job.error" :title="job.error" type="warning" :closable="false" />
-    <el-alert v-for="warning in job.warnings" :key="warning" :title="warning" type="warning" :closable="false" />
+    <el-alert v-for="warning in job.warnings" :key="warning" :title="warning" :description="exportWarningAdvice(warning, text)" type="warning" :closable="false" />
     <details v-if="job.files.length">
       <summary>{{ text('查看文件变更', 'View file changes') }}</summary>
       <p v-for="file in reportFiles" :key="file.path" class="muted report-path">

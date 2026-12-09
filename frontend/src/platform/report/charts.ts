@@ -71,7 +71,9 @@ function base(lang: Lang): Option {
 
 export function summaryChart(doc: Comparison, lang: Lang, labels: Map<number, string>,
   names: ScenarioLabels = {}): Option {
-  const scenarios = doc.baseline.results.scenarios
+  const allScenarios = doc.baseline.results.scenarios
+  const scenarios = allScenarios.filter((s) => s.kind !== 'bfcl')
+  if (!scenarios.length && allScenarios.length) return bfclChart(doc, lang, labels, allScenarios[0].key)
   const runs = runsOf(doc)
   const hardware = ` (${hardwareText(doc)})`
   return {
@@ -333,5 +335,63 @@ export function mountChart(
       chart.dispose()
     },
     update: () => chart.setOption(build(width), true),
+  }
+}
+
+export function bfclChart(doc: Comparison, lang: Lang, labels: Map<number, string>, key: string,
+  width = 800): Option {
+  const runs = runsOf(doc)
+  const params = doc.benchmark.modules.find((m) => m.key === key)?.params ?? {}
+  const title = { text: 'BFCL V4', subtext: String(params.task_set ?? key), left: 'center' }
+  const grid = width < 720
+    ? [{ left: 64, right: 24, top: 100, height: 180 },
+      { left: 64, right: 24, top: 370, height: 180 }]
+    : [{ left: 72, right: '55%', top: 100, bottom: 60 },
+      { left: '61%', right: 28, top: 100, bottom: 60 }]
+  const accuracy = tr(lang, 'bfclAccuracy')
+  if (runs.some((r) => (scenarioOf(r, key)?.levels.length ?? 0) > 0)) {
+    return {
+      ...base(lang),
+      title,
+      tooltip: { trigger: 'axis', confine: true },
+      legend: { top: 45 },
+      grid,
+      xAxis: [0, 1].map((gridIndex) => ({
+        type: 'value', name: tr(lang, 'bfclConcurrency'), nameLocation: 'middle', nameGap: 28,
+        gridIndex, minInterval: 1,
+      })),
+      yAxis: [{ type: 'value', name: 'TPM', gridIndex: 0 },
+        { type: 'value', name: `${accuracy} (%)`, min: 0, max: 100, gridIndex: 1 }],
+      series: runs.flatMap((r, i) => ['total_tpm', 'accuracy'].map((metric, axis) => ({
+        type: 'line', name: labels.get(r.run_id) ?? r.label,
+        xAxisIndex: axis, yAxisIndex: axis, connectNulls: false,
+        itemStyle: { color: PALETTE[i % PALETTE.length] },
+        data: (scenarioOf(r, key)?.levels ?? []).map((lv) => [lv.concurrency,
+          lv.metrics.valid === 0 || lv.metrics.valid === false || typeof lv.metrics[metric] !== 'number' ? null
+            : Number(lv.metrics[metric]) * (axis === 1 ? 100 : 1)]),
+      }))),
+    }
+  }
+  const data = (metric: string, scale = 1) => runs.map((r, i) => {
+    const raw = scenarioOf(r, key)?.metrics[metric]
+    return { value: typeof raw === 'number' ? raw * scale : null,
+      itemStyle: { color: PALETTE[i % PALETTE.length] } }
+  })
+  const names = runs.map((r) => labels.get(r.run_id) ?? r.label)
+  return {
+    ...base(lang),
+    title,
+    tooltip: { trigger: 'axis', axisPointer: { type: 'shadow' }, confine: true },
+    grid,
+    xAxis: [{ type: 'category', data: names, gridIndex: 0 },
+      { type: 'category', data: names, gridIndex: 1 }],
+    yAxis: [{ type: 'value', name: `${accuracy} (%)`, min: 0, max: 100, gridIndex: 0 },
+      { type: 'value', name: tr(lang, 'bfclPassed'), gridIndex: 1 }],
+    series: [
+      { type: 'bar', name: accuracy, xAxisIndex: 0, yAxisIndex: 0,
+        data: data('accuracy', 100), barMaxWidth: 56 },
+      { type: 'bar', name: tr(lang, 'bfclPassed'), xAxisIndex: 1, yAxisIndex: 1,
+        data: data('passed_cases_per_hour'), barMaxWidth: 56 },
+    ],
   }
 }

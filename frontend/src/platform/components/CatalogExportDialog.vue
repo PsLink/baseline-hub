@@ -19,11 +19,11 @@ const open = computed({
 })
 const draft = useCatalogExport(props, { open, api, t, text, errorText: apiErrorText })
 const {
-  baselineRun, optimizedRun, reportStatus, rows, name, hf,
+  baselineOnly, baselineRun, optimizedRun, reportStatus, rows, name, hf,
   displayName, description, family, tags, license, homepage, defaultVariant,
-  includeEnv, includeVolumes, startupMinutes, gpuProduct, advanced,
+  includeEnv, includeVolumes, startupMinutes, gpuFields, advanced,
   rememberCalls, loading, error, preview, picked, ready, baselineCandidates, optimizedCandidates, changePair, isNew, onTick,
-  variantIds, inputs, questions, kept, summary, decide, useSuggestion, hfSuggestion, catalogStatus,
+  variantIds, inputs, questions, kept, summary, decide, useSuggestion, hfSuggestion, catalogStatus, warningAdvice,
 } = draft
 const publication = useCatalogPublication(publicationApi, open)
 const { state, authorized, identity, checking, identityError, running, canSubmit, loadIdentity, submit } = publication
@@ -73,18 +73,21 @@ async function preparePublication() {
     <template v-if="step === 'configure'">
       <el-form label-width="110px" size="small" :disabled="busy || running">
         <el-form-item :label="t('catalogExport.model')">
-          <template v-if="!isNew"><strong>{{ name || modelName }}</strong></template>
-          <el-input v-else v-model="name" :placeholder="modelName" class="mono" />
+          <el-input v-model="name" :placeholder="modelName" class="mono" />
           <el-tag v-if="catalogStatus" size="small" class="hint"
             :type="catalogStatus === 'found' ? 'success' : 'info'">
             {{ t(`catalogExport.catalog.${catalogStatus}`) }}</el-tag>
         </el-form-item>
-        <el-form-item v-if="isNew" :label="t('catalogExport.hf')" required>
+        <el-form-item :label="t('catalogExport.hf')" :required="isNew">
           <el-input v-model="hf" class="mono" placeholder="org/name" />
           <el-button v-if="hfSuggestion && !hf" size="small" link class="hint" @click="useSuggestion">
             {{ t('catalogExport.useSuggestion', { hf: hfSuggestion }) }}</el-button>
         </el-form-item>
-        <template v-if="trackSlug">
+        <el-form-item>
+          <el-checkbox v-model="baselineOnly">{{ text('仅发布 Baseline', 'Publish Baseline only') }}</el-checkbox>
+          <span v-if="baselineOnly" class="muted tiny">{{ text('仅发布所选 Baseline 的配置及测量信息，不生成或附带对比报告。', 'Publish only the selected Baseline configuration and measurement information, without a comparison report.') }}</span>
+        </el-form-item>
+        <template v-if="trackSlug || baselineOnly">
           <el-form-item label="Baseline">
             <template v-if="fixedBaselineRunId">
               <strong>{{ rows.find(r => r.run_id === fixedBaselineRunId)?.label || fixedBaselineRunId }}</strong>
@@ -94,7 +97,7 @@ async function preparePublication() {
               <el-option v-for="row in baselineCandidates" :key="row.run_id" :value="row.run_id" :label="row.label" />
             </el-select>
           </el-form-item>
-          <el-form-item label="Optimized">
+          <el-form-item v-if="!baselineOnly" label="Optimized">
             <el-select v-model="optimizedRun" :placeholder="text('选择 Optimized', 'Select Optimized')" @change="changePair">
               <el-option v-for="row in optimizedCandidates" :key="row.run_id" :value="row.run_id" :label="row.label" />
             </el-select>
@@ -158,18 +161,21 @@ async function preparePublication() {
                 <el-input-number v-model="startupMinutes" :min="1" :max="240" size="small"
                   :placeholder="t('catalogExport.auto')" :value-on-clear="null" />
               </el-form-item>
-              <el-form-item label="gpuProduct">
-                <el-input v-model="gpuProduct" class="mono" :placeholder="t('catalogExport.auto')" />
+              <el-form-item v-for="row in gpuFields" :key="row.run_id" :label="`gpuProduct · ${row.label}`">
+                <el-select v-model="row.gpuProduct" multiple filterable allow-create default-first-option
+                  class="mono" :placeholder="t('catalogExport.auto')">
+                  <el-option v-for="product in row.gpuOptions" :key="product" :value="product" :label="product" />
+                </el-select>
               </el-form-item>
             </el-form>
           </fieldset>
         </el-collapse-item>
       </el-collapse>
-      <p class="muted tiny">{{ trackSlug ? text('预览时自动复用或生成对应报告，并检查发布内容。', 'Preview reuses or generates the comparison report and checks publication contents.') : text('预览时自动检查配置，并附带可用的对应报告。', 'Preview checks the configuration and includes an available matching report.') }}</p>
+      <p class="muted tiny">{{ baselineOnly ? text('预览时仅检查 Baseline 配置，不生成或附带对比报告。', 'Preview checks only the Baseline configuration without a comparison report.') : trackSlug ? text('预览时自动复用或生成对应报告，并检查发布内容。', 'Preview reuses or generates the comparison report and checks publication contents.') : text('预览时自动检查配置，并附带可用的对应报告。', 'Preview checks the configuration and includes an available matching report.') }}</p>
       <el-alert v-if="preview?.errors.length" type="error" :closable="false" :title="t('catalogExport.fixFirst')">
         <ul class="list"><li v-for="(item, i) in preview.errors" :key="i">{{ item }}</li></ul>
       </el-alert>
-      <el-alert v-for="warning in preview?.warnings || []" :key="warning" type="warning" :closable="false" :title="warning" />
+      <el-alert v-for="warning in preview?.warnings || []" :key="warning" type="warning" :closable="false" :title="warning" :description="warningAdvice(warning)" />
       <div v-if="questions.length" class="questions">
         <h4>{{ text('待确认：是否公开以下环境变量？', 'Decide whether to publish these environment variables') }}</h4>
         <div v-for="q in questions" :key="q.name" class="q-row">
@@ -182,12 +188,15 @@ async function preparePublication() {
     </template>
 
     <template v-else>
-      <p><strong>{{ name || modelName }}</strong></p>
+      <p><strong>{{ preview?.name || name || modelName }}</strong></p>
       <p v-for="row in picked" :key="row.run_id" class="configuration-summary">
-        <span class="muted">{{ trackSlug ? row.role : text('配置', 'Configuration') }}</span> {{ row.label }}
+        <span class="muted">{{ baselineOnly ? 'baseline' : trackSlug ? row.role : text('配置', 'Configuration') }}</span> {{ row.label }}
       </p>
-      <p v-if="reportStatus" class="muted">{{ reportStatus }}</p>
+      <p v-if="baselineOnly" class="muted">{{ text('仅发布 Baseline，不附带对比报告。', 'Publish Baseline only, without a comparison report.') }}</p>
+      <p v-else-if="reportStatus" class="muted">{{ reportStatus }}</p>
       <p v-else class="muted">{{ preview?.report_source ? text('将附带已有比较报告。', 'The matching comparison report will be included.') : text('未附带比较报告，本次仅发布配置。', 'No comparison report is attached; this publication contains configuration only.') }}</p>
+      <el-alert v-for="warning in preview?.warnings.filter(w => !state.job?.warnings?.includes(w)) || []"
+        :key="warning" type="warning" :closable="false" :title="warning" :description="warningAdvice(warning)" />
       <CatalogPublicationReview v-if="state.job" :job="state.job" />
     </template>
 

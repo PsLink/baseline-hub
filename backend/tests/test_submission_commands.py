@@ -136,3 +136,108 @@ def test_invalid_entry_does_not_expose_credentials_or_environment_values():
         })
     assert error.value.status_code == 422
     assert "private" not in str(error.value.detail)
+
+
+def test_recipe_creation_preserves_yaml_without_explicit_image(commands):
+    http, state, _ = commands
+    body = {
+        "name": "recipe", "recipe_text": "# comment\nengine: vllm\n",
+        "recipe_source": "model/variant",
+    }
+    assert create_submission(http, "demo", validate_entry(body)) == {"id": 7}
+    assert json.loads(state["requests"][-1].content) == body
+
+
+@pytest.mark.parametrize("field,value", [
+    ("command", "vllm serve x"), ("engine_args", {"tp": 8}),
+    ("extra_env", {"X": "1"}), ("extra_volumes", {"/a": "/b"}),
+    ("machine_count", 1),
+])
+def test_recipe_rejects_mixed_launch_config(field, value):
+    with pytest.raises(HTTPException) as error:
+        validate_entry({"name": "recipe", "recipe_text": "engine: vllm", field: value})
+    assert error.value.status_code == 422
+
+
+def test_recipe_size_is_limited_by_utf8_bytes():
+    with pytest.raises(HTTPException):
+        validate_entry({"name": "recipe", "recipe_text": "字" * 100_000})
+
+
+def test_recipe_explicit_image_must_be_verified(commands):
+    http, state, _ = commands
+    with pytest.raises(HTTPException) as error:
+        create_submission(http, "demo", validate_entry({
+            "name": "recipe", "recipe_text": "engine: vllm", "image": "wrong",
+        }))
+    assert error.value.status_code == 422
+    assert all(request.method == "GET" for request in state["requests"])
+
+
+def test_recipe_evolution_omits_source_and_launch_defaults(commands):
+    http, state, linked = commands
+    submission_action(http, 7, "resubmit", {
+        "name": "recipe", "recipe_text": "engine: vllm\n",
+    }, linked)
+    assert json.loads(state["requests"][-1].content) == {
+        "name": "recipe", "recipe_text": "engine: vllm\n",
+    }
+
+
+def test_recipe_source_is_not_supported_by_evolution(commands):
+    http, state, linked = commands
+    with pytest.raises(HTTPException) as error:
+        submission_action(http, 7, "resubmit", {
+            "name": "recipe", "recipe_text": "engine: vllm", "recipe_source": "new/source",
+        }, linked)
+    assert error.value.status_code == 422
+
+
+@pytest.mark.parametrize("operation", ["create", "resubmit"])
+@pytest.mark.parametrize("scan", [None, {"mode": "linear", "min": 1, "max": 8, "points": 5}])
+def test_bfcl_scan_forwarding_preserves_explicit_null_and_plan(commands, operation, scan):
+    http, state, linked = commands
+    body = {"name": "BFCL", "image": "verified:v1", "bfcl_sweep": scan}
+    if operation == "create":
+        create_submission(http, "demo", validate_entry(body))
+    else:
+        submission_action(http, 7, "resubmit", body, linked)
+    assert json.loads(state["requests"][-1].content) == body
+
+
+@pytest.mark.parametrize("operation", ["create", "resubmit"])
+def test_bfcl_omission_stays_omitted_for_fixed_or_inherited_plan(commands, operation):
+    http, state, linked = commands
+    body = {"name": "BFCL", "image": "verified:v1"}
+    if operation == "create":
+        create_submission(http, "demo", validate_entry(body))
+    else:
+        submission_action(http, 7, "resubmit", body, linked)
+    assert "bfcl_sweep" not in json.loads(state["requests"][-1].content)
+
+
+@pytest.mark.parametrize("scan", [
+    {"min": 0, "max": 8}, {"min": 1, "max": 129},
+    {"min": 1, "max": 3}, {"min": 8, "max": 4},
+    {"min": 1, "max": 8, "points": 1}, {"min": 1, "max": 128, "points": 17},
+    {"min": True, "max": 8}, {"min": "1", "max": 8}, {"min": 1.0, "max": 8},
+    {"min": 1, "max": 8, "points": 5.0},
+    {"min": 1, "max": 8, "mode": "log"},
+    {"min": 1, "max": 8, "resolved_concurrencies": [1, 8]},
+    {"min": 1, "max": 8, "benchmark_config_hash": "client-controlled"},
+])
+def test_bfcl_scan_rejects_invalid_or_frozen_input(scan):
+    with pytest.raises(HTTPException) as error:
+        validate_entry({"name": "BFCL", "image": "verified:v1", "bfcl_sweep": scan})
+    assert error.value.status_code == 422
+
+
+def test_bfcl_scan_is_compatible_with_recipe_and_defaults_are_upstream_compatible(commands):
+    http, state, _ = commands
+    create_submission(http, "demo", validate_entry({
+        "name": "BFCL recipe", "recipe_text": "engine: vllm\n",
+        "bfcl_sweep": {"min": 4, "max": 18},
+    }))
+    body = json.loads(state["requests"][-1].content)
+    assert body["bfcl_sweep"] == {"min": 4, "max": 18}
+    assert body["recipe_text"] == "engine: vllm\n"

@@ -22,6 +22,45 @@ export default {
     }
   },
   "baselineHub": {
+    "bfcl": {
+      "scan": "Scan BFCL concurrency", "min": "Minimum concurrency", "max": "Maximum concurrency", "points": "Sample points",
+      "scanInvalid": "Use integer concurrency 1–128 and 2–16 points, with enough distinct integers in the range.",
+      "scanHint": "One deployment tests each point in order. Disable to use benchmark fixed concurrency. Each point has its own time limit. Allow enough track runtime.",
+      "results": "BFCL concurrency scan", "rawTpm": "Raw total TPM", "uptime": "Uptime", "caseConcurrency": "Case concurrency",
+      "normalizedRanking": "Total TPM normalized to 8 GPUs using all GPUs serving the endpoint",
+      "rawRanking": "Measured total TPM across the serving endpoint",
+      "rules": "BFCL thresholds", "rulesUnavailable": "Benchmark thresholds unavailable",
+      "gateHint": "BFCL uses the thresholds defined by its benchmark. On a concurrency scan, the eligible point with the highest total TPM is selected.",
+    },
+    "recipe": {
+      "method": "Submission method",
+      "command": "Command / parameters",
+      "yaml": "Recipe YAML",
+      "importFile": "Import YAML file",
+      "placeholder": "Paste a complete Variant, LLMService or Recipe YAML document",
+      "hint": "Accepts .yaml / .yml, up to 256 KiB. Sent as written. The recipe defines flags, environment, volumes and topology; AutoTune performs final validation.",
+      "required": "Enter Recipe YAML",
+      "tooLarge": "Recipe YAML must not exceed 256 KiB (UTF-8)",
+      "invalid": "YAML syntax error at line {line}, column {column}",
+      "mapping": "Enter one YAML mapping, not an array, scalar or multiple documents",
+      "fileType": "Choose a .yaml or .yml file",
+      "fileReadFailed": "Unable to read the file. Choose it again or paste its contents.",
+      "source": "Source identifier (optional)",
+      "sourceHint": "A source label only; the backend will not fetch a file from this identifier.",
+      "override": "Override with a verified track image",
+      "useYamlImage": "Use the image in YAML",
+      "overrideHint": "A selection overrides the YAML image. Leave empty to use its image, which must still pass track verification.",
+      "locked": "Evolve recipe entries through YAML. Create a new entry to use commands.",
+      "normalized": "This is the recipe saved by the backend. Original comments and formatting cannot be restored.",
+      "sourceEvolution": "The current backend cannot update the source on evolution. Submitting new YAML clears the old source.",
+      "saved": "Saved recipe",
+      "copy": "Copy YAML",
+      "download": "Download YAML",
+      "copied": "YAML copied",
+      "copyFailed": "Unable to copy. Select and copy the text manually.",
+      "resources": "Nodes and cards are derived from the recipe. The resolved resources appear after submission.",
+      "servedHint": "This is the track default served name. The backend preserves a served name explicitly set by the recipe."
+    },
     "weights": {
       "present": "has the weights",
       "absent": "no weights",
@@ -55,7 +94,7 @@ export default {
       "empty": "No matching tracks"
     },
     "abort": "Abort",
-    "about": "A track fixes the weights, the served name, the card type, the verified images and an SLO gate (a TTFT ceiling and a per-request output tok/s floor). An entry is a launch config; the platform runs it once on a free machine of that card type, sweeps concurrency under the gate, and ranks it by per-machine TPM at 8 cards — so one-card and two-card entries share a board. Entries evolve by resubmission: every version keeps its own row.",
+    "about": "A track defines the model weights, served name, card type, verified images, and evaluation rules. Each entry runs the track’s benchmark and ranks by the configured metric when it qualifies. Each resubmission keeps its own result.",
     "admin": {
       "adopt": "Attach legacy entries that match",
       "benchmark": {

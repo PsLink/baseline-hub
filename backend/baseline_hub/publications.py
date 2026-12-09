@@ -2,7 +2,6 @@
 
 from urllib.parse import quote
 
-import yaml
 from fastapi import HTTPException
 from sqlalchemy import select
 
@@ -31,15 +30,12 @@ def publication_summary_query():
     )
 
 
-def publication_title(name, files):
-    products = []
-    for file in files:
-        if file.get("kind") != "variant":
-            continue
-        document = yaml.safe_load(file["text"])
-        products.extend((document.get("requires") or {}).get("gpuProduct") or [])
-    gpu = ", ".join(dict.fromkeys(products)) or "GPU"
-    return f"baseline_hub: {name} on {gpu} measured variants"
+def publication_title(name, variants):
+    cards = ", ".join(dict.fromkeys(
+        variant["gpu_type"] for variant in variants if variant.get("gpu_type")
+    ))
+    hardware = f" on {cards}" if cards else ""
+    return f"baseline_hub: {name}{hardware} measured variants"
 
 
 def publication_body(public_url, benchmarks, variants, report_id=None):

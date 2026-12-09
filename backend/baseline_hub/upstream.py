@@ -34,7 +34,7 @@ def client(request, token=None):
         yield http
 
 
-def request_response(http, method, path, *, body=None, params=None):
+def request_response(http, method, path, *, body=None, params=None, allowed_statuses=()):
     try:
         response = http.request(
             method, path, params=params, **({"json": body} if body is not None else {})
@@ -43,7 +43,7 @@ def request_response(http, method, path, *, body=None, params=None):
         raise HTTPException(504, "AutoTune 响应超时") from None
     except httpx.HTTPError:
         raise HTTPException(502, "无法连接 AutoTune，请检查后端和代理") from None
-    if not 200 <= response.status_code < 300:
+    if not 200 <= response.status_code < 300 and response.status_code not in allowed_statuses:
         try:
             value = response.json()
         except ValueError:

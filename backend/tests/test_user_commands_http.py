@@ -56,3 +56,46 @@ def test_creating_work_keeps_uncertain_result_and_csrf_contract(platform, path):
     assert response.json()["code"] == "operation_uncertain"
     assert isinstance(response.json()["detail"], str)
     assert len(posts) == 1
+
+
+@pytest.mark.parametrize("path", [
+    "/api/platform/tracks/qwen-a100/submissions",
+    "/api/platform/api/baseline-hub/tracks/qwen-a100/submissions",
+])
+def test_recipe_routes_preserve_yaml_and_never_echo_private_values(platform, path):
+    import json
+
+    client, _, _, state, _ = platform
+    _, headers = sign_in(client)
+    body = {
+        "name": "recipe", "recipe_text": "# comment\nengine: vllm\nvalues: {}\n",
+        "recipe_source": "model/variant",
+    }
+    response = client.post(path, json=body, headers=headers)
+    assert response.status_code == 201, response.text
+    assert json.loads(state["requests"][-1].content) == body
+    assert state["requests"][-1].headers["authorization"] == "Bearer token-alice"
+    assert client.post(path, json=body).status_code == 403
+    response = client.post(path, json={
+        **body, "extra_env": {"SECRET": "private-env"}, "contest_api_token": "private-token",
+    }, headers=headers)
+    assert response.status_code == 422
+    assert "private" not in response.text
+
+
+@pytest.mark.parametrize("path", [
+    "/api/platform/tracks/qwen-a100/submissions",
+    "/api/platform/api/baseline-hub/tracks/qwen-a100/submissions",
+    "/api/platform/api/baseline-hub/submissions/73/resubmit",
+])
+def test_bfcl_scan_routes_preserve_plan_and_null(platform, path):
+    import json
+
+    client, _, _, state, _ = platform
+    _, headers = sign_in(client)
+    for scan in ({"mode": "linear", "min": 1, "max": 8, "points": 5}, None):
+        body = {"name": "BFCL", "image": "engine:v1", "bfcl_sweep": scan}
+        response = client.post(path, json=body, headers=headers)
+        assert response.status_code == 201, response.text
+        assert json.loads(state["requests"][-1].content) == body
+        assert state["requests"][-1].headers["authorization"] == "Bearer token-alice"

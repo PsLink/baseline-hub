@@ -1,6 +1,6 @@
 """Submission validation and user-owned operations shared by HTTP route adapters."""
 
-from typing import Any
+from typing import Annotated, Any, Literal
 from urllib.parse import quote
 
 from fastapi import HTTPException
@@ -8,13 +8,36 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_valida
 
 from baseline_hub.upstream import call, request_operation, request_response
 
+RECIPE_MAX_BYTES = 256 * 1024
 
-class Entry(BaseModel):
+
+Concurrency = Annotated[int, Field(strict=True, ge=1, le=128)]
+
+
+class BFCLSweepPlan(BaseModel):
+    """Public AutoTune scan input; frozen protocol fields belong to upstream."""
+
     model_config = ConfigDict(extra="forbid")
+    mode: Literal["linear"] = "linear"
+    min: Concurrency
+    max: Concurrency
+    points: int = Field(default=5, strict=True, ge=2, le=16)
+
+    @model_validator(mode="after")
+    def validate_range(self):
+        if self.max - self.min + 1 < self.points:
+            raise ValueError("the range must contain at least points distinct integers")
+        return self
+
+
+class LaunchEntry(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    bfcl_sweep: BFCLSweepPlan | None = None
     name: str = Field(min_length=1, max_length=128)
-    image: str = Field(min_length=1, max_length=255)
+    image: str = Field(default="", max_length=255)
     command: str = Field(default="", max_length=32768)
     engine_args: dict[str, Any] = Field(default_factory=dict)
+    recipe_text: str = Field(default="", max_length=RECIPE_MAX_BYTES)
     notes: str = Field(default="", max_length=10000)
     machine_count: int = Field(default=1, ge=1)
     service_port: int = Field(default=28200, ge=1024, le=65535)
@@ -31,15 +54,34 @@ class Entry(BaseModel):
     def config_present(self):
         if not self.name.strip():
             raise ValueError("请填写名称")
+        if len(self.recipe_text.encode("utf-8")) > RECIPE_MAX_BYTES:
+            raise ValueError("Recipe YAML 超过 256 KiB")
+        if self.recipe_text.strip():
+            if (self.command.strip() or self.engine_args or self.extra_env or self.extra_volumes
+                    or "machine_count" in self.model_fields_set):
+                raise ValueError("Recipe YAML 不可混用启动字段")
+        elif not self.image.strip():
+            raise ValueError("请选择镜像")
         return self
 
 
-def validate_entry(body):
+class Entry(LaunchEntry):
+    recipe_source: str = Field(default="", max_length=255)
+
+
+class ResubmitEntry(LaunchEntry):
+    """The upstream evolution endpoint does not accept recipe_source."""
+
+
+def validate_entry(body, *, resubmit=False):
     try:
-        return Entry.model_validate(body)
+        return (ResubmitEntry if resubmit else Entry).model_validate(body)
     except ValidationError:
         # Never echo contest tokens or environment values in validation errors.
-        raise HTTPException(422, "提交字段无效，请检查名称、镜像和引擎参数") from None
+        raise HTTPException(422, (
+            "提交字段无效，请检查名称、镜像及配置；"
+            "Recipe 不可混用启动字段，且不能超过 256 KiB；BFCL 扫描需满足并发及点数限制"
+        )) from None
 
 
 def _check_track(http, slug, entry):
@@ -47,7 +89,7 @@ def _check_track(http, slug, entry):
     rules = call(http, "GET", path)
     if rules.get("status") != "open":
         raise HTTPException(409, "赛道尚未开放或已关闭")
-    if entry.image not in {item.get("image") for item in rules.get("images", [])}:
+    if entry.image and entry.image not in {item.get("image") for item in rules.get("images", [])}:
         raise HTTPException(422, "请选择该赛道已验证的镜像")
     return path
 
@@ -89,7 +131,12 @@ def submission_action(http, ident, action, body, linked, *, params=None):
     if action == "resubmit":
         if not submission.get("track_slug"):
             raise HTTPException(403, "普通用户只能在赛道中重投")
-        entry = validate_entry(body)
+        entry = validate_entry(body, resubmit=True)
+        if submission.get("recipe") and (
+            entry.command.strip() or entry.engine_args or entry.extra_env or entry.extra_volumes
+            or "machine_count" in entry.model_fields_set
+        ):
+            raise HTTPException(422, "Recipe 提交只能通过 Recipe YAML 迭代")
         _check_track(http, submission["track_slug"], entry)
         body = entry.model_dump(exclude_unset=True, exclude={
             "contributor", "remember_contributor", "contest_api_token", "remember_contest_token",

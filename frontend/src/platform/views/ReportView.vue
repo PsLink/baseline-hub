@@ -1,11 +1,8 @@
 <script setup lang="ts">
 import { rememberedPage } from '../composables/pageState'
 const reportsUrl = rememberedPage('/reports')
-/** One saved report, rendered by the same renderer the HTML export carries
- *  (src/report/): the agent's markdown with its chart/table/command blocks
- *  drawn live from the comparison frozen with the report. Older reports with
- *  PNG assets render too — their images are fetched through the API so the
- *  session's credentials apply. */
+/** Render a saved report's Markdown and the blocks drawn from its frozen
+ *  comparison. Fetch attachments through the API with the user's session. */
 import { ElMessage } from 'element-plus'
 import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
@@ -28,8 +25,11 @@ const exporting = ref(false)
 const body = ref<HTMLElement | null>(null)
 let assetUrls: string[] = []
 let dispose: (() => void) | null = null
+let loadController: AbortController | null = null
 
 function cleanup() {
+  loadController?.abort()
+  loadController = null
   dispose?.()
   dispose = null
   for (const url of assetUrls) URL.revokeObjectURL(url)
@@ -38,40 +38,55 @@ function cleanup() {
 
 async function load() {
   cleanup()
+  const controller = new AbortController()
+  loadController = controller
+  const { signal } = controller
   report.value = null
   missing.value = false
   loadError.value = ''
   const id = route.params.id
+  const isCurrent = () => !signal.aborted && route.params.id === id
   let detail: AgentReportDetail
   try {
-    detail = (await api.get(`/agent/v1/reports/${id}`)).data
+    detail = (await api.get(`/agent/v1/reports/${id}`, { signal })).data
   } catch (error: any) {
+    if (!isCurrent()) return
     if (error.response?.status === 404) missing.value = true
     else loadError.value = apiErrorText(error, t('common.loadFailed'))
     return
   }
+  if (!isCurrent()) return
   // An <img> cannot send the auth header: fetch each asset, hand over blob URLs.
-  const urls: Record<string, string> = {}
-  await Promise.all(detail.asset_names.map(async (name) => {
+  const assets = await Promise.all(detail.asset_names.map(async (name) => {
     try {
-      const { data } = await api.get(`/agent/v1/reports/${id}/assets/${name}`, { responseType: 'blob' })
-      urls[name] = URL.createObjectURL(data)
+      const { data } = await api.get<Blob>(`/agent/v1/reports/${id}/assets/${name}`, {
+        responseType: 'blob', signal,
+      })
+      return { name, data }
     } catch {
       /* a missing image leaves a broken image, not a broken page */
+      return null
     }
   }))
-  assetUrls = Object.values(urls)
+  if (!isCurrent()) return
+  const urls = new Map<string, string>()
+  for (const asset of assets) {
+    if (!asset) continue
+    const url = URL.createObjectURL(asset.data)
+    urls.set(asset.name, url)
+    assetUrls.push(url)
+  }
   report.value = detail
   await nextTick()
-  if (!body.value) return
+  if (!isCurrent() || !body.value) return
   try {
     dispose = renderReport(body.value, {
-    markdown: detail.markdown,
-    comparison: detail.comparison as unknown as Comparison,
-    lang: detail.lang === 'zh' ? 'zh' : 'en',
-    labels: detail.labels,
-    scenarioLabels: detail.scenario_labels ?? {},
-    resolveAsset: (name) => urls[name] ?? name,
+      markdown: detail.markdown,
+      comparison: detail.comparison as unknown as Comparison,
+      lang: detail.lang === 'zh' ? 'zh' : 'en',
+      labels: detail.labels,
+      scenarioLabels: detail.scenario_labels ?? {},
+      resolveAsset: (name) => urls.get(name) ?? name,
     })
   } catch {
     loadError.value = locale.value === 'zh' ? '报告内容无法显示，可重试或导出源文件查看。' : 'The report could not be rendered. Retry or download its source.'

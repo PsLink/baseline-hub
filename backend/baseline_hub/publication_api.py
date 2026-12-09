@@ -15,9 +15,11 @@ from baseline_hub.auth import identity
 from baseline_hub.catalog import slug
 from baseline_hub.catalog.requests import CatalogExportRequest
 from baseline_hub.catalog_exports import check_sources, preview_export
-from baseline_hub.catalog_reports import check_comparison, upstream_source
+from baseline_hub.catalog_reports import check_comparison
 from baseline_hub.models import CatalogPublication, GithubCredential, GithubIdentity, User
 from baseline_hub.publication_files import prepare_files
+from baseline_hub.publication_reports import require_hashed_reports
+from baseline_hub.publication_yaml import require_filtered_variants
 from baseline_hub.publications import (
     output,
     owned_publication,
@@ -101,12 +103,10 @@ def preview(
         )
         try:
             snapshot = github.snapshot() | {"repository": config.catalog_repository}
-            # Obtain complete variant documents, even when the published index is stale.
-            exported = preview_export(
-                http, upstream_source(source) | {"use_catalog": False}
-            ).json()
+            export_source = {k: v for k, v in source.items() if k != "track_slug"}
+            exported = preview_export(http, export_source).json()
             files, name, _ = prepare_files(
-                github, snapshot, exported, upstream_source(source), http
+                github, snapshot, exported, export_source, http
             )
             benchmarks = []
             if track:
@@ -132,7 +132,7 @@ def preview(
             description = publication_body(
                 config.public_url, benchmarks, variants, source.get("report_id")
             )
-            if source.get("track_slug") and not any(
+            if source.get("track_slug") and not source.get("baseline_only") and not any(
                 f.get("kind") == "report" and f["path"].endswith(".html")
                 for f in exported.get("files", [])
             ):
@@ -156,6 +156,8 @@ def preview(
                 "github_id": token.github_id,
                 "connection_url": frozen["connection_url"],
                 "files": files,
+                "variants": exported_variants,
+                "warnings": frozen["export_warnings"],
             },
             sort_keys=True,
         ).encode()
@@ -184,7 +186,7 @@ def preview(
         snapshot=snapshot,
         files=files,
         request=frozen,
-        title=publication_title(name, files),
+        title=publication_title(name, exported_variants),
         body=description,
         branch=f"baseline-hub/catalog/{slug(name)[:30]}-{ident}",
     )
@@ -214,6 +216,11 @@ def submit(
     if row.request.get("connection_url") != config.upstream_url.rstrip("/"):
         raise HTTPException(409, "AutoTune 实例已变化，请重新预览")
     if row.status in {"preview", "failed", "needs_authorization"}:
+        try:
+            require_filtered_variants(row.files)
+            require_hashed_reports(row.files)
+        except publishing.PublishingError as exc:
+            raise HTTPException(409, str(exc)) from None
         with authorized(request, browser, db) as http:
             check_sources(http, row.request, identity(db, browser.user_id, config))
             check_comparison(http, row.request, require_report=True)

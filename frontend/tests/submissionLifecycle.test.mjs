@@ -34,6 +34,7 @@ async function mountDialog(t, options = {}, behavior = {}) {
       ConfigChips: {}, InfoHint: {}, useI18n: () => ({ t: key => key, locale: vue.ref('en') }),
     },
     '../types': {},
+    './RecipeEditor.vue': {},
   }
   modules['../composables/useSubmissionDraft'] = { useSubmissionDraft }
   const context = vm.createContext({ exports: {}, window: globalThis.window, require: name => {
@@ -130,4 +131,18 @@ test('explicit discard asks for confirmation and clears the draft', async t => {
   assert.equal(state.dirty, false)
   assert.equal(state.form.name, '')
   assert.deepEqual(events, [['update:modelValue', false]])
+})
+
+test('dialog recipe submission does not require a separate image', async t => {
+  const { state, calls } = await mountDialog(t, {
+    modelValue: true,
+    track: { id: 1, slug: 'recipe-track', name: 'Recipe track', images: [] },
+  })
+  state.mode = 'recipe'
+  state.form.name = 'Recipe'
+  state.form.recipe_text = 'engine: vllm\nvalues: {}\n'
+  await state.submitWithValidation()
+  assert.equal(calls.length, 1)
+  assert.equal(calls[0].body.recipe_text, state.form.recipe_text)
+  assert.equal('image' in calls[0].body, false)
 })

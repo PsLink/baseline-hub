@@ -14,6 +14,7 @@
  *  "Start from" copies an earlier entry's config into a new entry; evolving
  *  an entry into its next version is the entry page's job.
  */
+import RecipeEditor from './RecipeEditor.vue'
 import { CopyDocument } from '@element-plus/icons-vue'
 import { onBeforeRouteLeave } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
@@ -43,7 +44,7 @@ const open = computed({
 const track = computed(() => props.track ?? null)
 const resubmitOf = computed(() => props.resubmitOf ?? null)
 const {
-  dirty, discardDraft, contestBoard, hasSavedToken, publishedAs, advanced, asJson,
+  canScan, scanPoints, mode, recipeLocked, dirty, discardDraft, contestBoard, hasSavedToken, publishedAs, advanced, asJson,
   busy, uncertain, validationTarget, validationMessage, validationRevision, revealValidation, parsing, parseReport, trackReport, form,
   argRows, envRows, volRows, jsonBad, commandFocused, focusedPane,
   cardsFromRows, supportsNodes, nodeCount, perNodeCards, nodesBad, parsedArgs,
@@ -161,10 +162,11 @@ watch(validationRevision, async () => {
 })
 watch(() => [form.value.name, form.value.image, form.value.model_path, form.value.command,
   form.value.argsText, form.value.envText, form.value.volumesText, form.value.machine_count,
-  form.value.gpu_count, form.value.service_port, form.value.contributor, form.value.contest_api_token],
+  form.value.gpu_count, form.value.service_port, form.value.contributor, form.value.contest_api_token,
+  form.value.recipe_text, form.value.recipe_source, form.value.recipe_image],
 (values, previous) => {
   const fields = ['name', 'image', 'model_path', 'command', 'args', 'env', 'vols', 'nodes',
-    'gpu', 'placement', 'publishing', 'publishing']
+    'gpu', 'placement', 'publishing', 'publishing', 'recipe_text', 'recipe_source', 'recipe_image']
   if (fields.some((field, index) => field === validationTarget.value && values[index] !== previous[index])) {
     validationTarget.value = ''
     validationMessage.value = ''
@@ -176,7 +178,7 @@ async function submitWithValidation() {
   validationTarget.value = ''
   const required = [
     { field: 'name', value: form.value.name, message: t('baselineHub.submit.nameRequired') },
-    { field: 'image', value: form.value.image, message: t('baselineHub.submit.imageRequired') },
+    ...(mode.value === 'command' ? [{ field: 'image', value: form.value.image, message: t('baselineHub.submit.imageRequired') }] : []),
     ...(!track.value ? [{ field: 'model_path', value: form.value.model_path,
       message: t('baselineHub.submit.modelRequired') }] : []),
   ].find((item) => !item.value.trim())
@@ -225,11 +227,28 @@ const title = computed(() => {
     </div>
 
     <el-form label-position="top" :disabled="busy" @submit.prevent="submitWithValidation">
+    <section v-if="canScan" data-field="bfcl" class="bfcl-scan">
+      <el-checkbox v-model="form.scanEnabled">{{ t('baselineHub.bfcl.scan') }}</el-checkbox>
+      <div v-if="form.scanEnabled" class="bfcl-inputs">
+        <el-form-item :label="t('baselineHub.bfcl.min')"><el-input-number v-model="form.scanMin" :min="1" :max="128" :precision="0" /></el-form-item>
+        <el-form-item :label="t('baselineHub.bfcl.max')"><el-input-number v-model="form.scanMax" :min="1" :max="128" :precision="0" /></el-form-item>
+        <el-form-item :label="t('baselineHub.bfcl.points')"><el-input-number v-model="form.scanPoints" :min="2" :max="16" :precision="0" /></el-form-item>
+        <p :class="scanPoints.length ? 'muted' : 'crossed-val'">{{ scanPoints.length ? scanPoints.join(' → ') : t('baselineHub.bfcl.scanInvalid') }}</p>
+      </div>
+      <p class="muted tiny">{{ t('baselineHub.bfcl.scanHint') }}</p>
+    </section>
+      <el-form-item v-if="track" :label="t('baselineHub.recipe.method')">
+        <el-radio-group v-model="mode" :disabled="busy || recipeLocked">
+          <el-radio-button value="command">{{ t('baselineHub.recipe.command') }}</el-radio-button>
+          <el-radio-button value="recipe">{{ t('baselineHub.recipe.yaml') }}</el-radio-button>
+        </el-radio-group>
+        <div v-if="recipeLocked" class="muted tiny">{{ t('baselineHub.recipe.locked') }}</div>
+      </el-form-item>
       <div class="grid-2">
         <el-form-item data-field="name" :error="validationTarget === 'name' ? validationMessage : ''" :label="t('baselineHub.submit.name')">
           <el-input v-model="form.name" placeholder="e.g. sglang cookbook" />
         </el-form-item>
-        <el-form-item v-if="track" data-field="image" :error="validationTarget === 'image' ? validationMessage : ''">
+        <el-form-item v-if="track && mode === 'command'" data-field="image" :error="validationTarget === 'image' ? validationMessage : ''">
           <template #label>
             <span>{{ t('baselineHub.submit.verifiedImage') }}</span>
             <InfoHint>{{ t('baselineHub.submit.verifiedHint') }}</InfoHint>
@@ -247,7 +266,7 @@ const title = computed(() => {
             </template>
           </div>
         </el-form-item>
-        <el-form-item v-else data-field="image" :error="validationTarget === 'image' ? validationMessage : ''" :label="t('baselineHub.submit.dockerImage')">
+        <el-form-item v-else-if="!track" data-field="image" :error="validationTarget === 'image' ? validationMessage : ''" :label="t('baselineHub.submit.dockerImage')">
           <el-input v-model="form.image" class="mono"
             placeholder="lmsysorg/sglang:v0.4.9" @input="onUiEdit" />
         </el-form-item>
@@ -257,7 +276,31 @@ const title = computed(() => {
           placeholder="/data/models/glm-5" @input="onUiEdit" />
       </el-form-item>
 
-      <el-form-item data-field="command">
+      <template v-if="mode === 'recipe'">
+        <el-form-item data-field="recipe_text" :label="t('baselineHub.recipe.yaml')"
+          :error="validationTarget === 'recipe_text' ? validationMessage : ''">
+          <RecipeEditor v-model="form.recipe_text" :disabled="busy" />
+        </el-form-item>
+        <p v-if="copiedFrom || recipeLocked" class="muted tiny">{{ t('baselineHub.recipe.normalized') }}</p>
+        <el-form-item v-if="!resubmitOf" data-field="recipe_source" :label="t('baselineHub.recipe.source')"
+          :error="validationTarget === 'recipe_source' ? validationMessage : ''">
+          <el-input v-model="form.recipe_source" :maxlength="255" placeholder="model/variant" />
+          <div class="muted tiny">{{ t('baselineHub.recipe.sourceHint') }}</div>
+        </el-form-item>
+        <el-alert v-else :title="t('baselineHub.recipe.sourceEvolution')" type="info" :closable="false" />
+        <details v-if="track" class="raw" :open="validationTarget === 'recipe_image'">
+          <summary>{{ t('baselineHub.recipe.override') }}</summary>
+          <el-form-item data-field="recipe_image" :label="t('baselineHub.submit.verifiedImage')"
+            :error="validationTarget === 'recipe_image' ? validationMessage : ''">
+            <el-select v-model="form.recipe_image" clearable :placeholder="t('baselineHub.recipe.useYamlImage')" style="width: 100%">
+              <el-option v-for="i in track.images" :key="i.image" :value="i.image"
+                :label="i.label ? `${i.label} · ${i.image}` : i.image" />
+            </el-select>
+            <p class="muted tiny">{{ t('baselineHub.recipe.overrideHint') }}</p>
+          </el-form-item>
+        </details>
+      </template>
+      <el-form-item v-if="mode === 'command'" data-field="command">
         <template #label>
           <span>{{ t('baselineHub.submit.wholeCommand') }}</span>
           <span v-if="parsing" class="muted tiny compiling">
@@ -282,7 +325,7 @@ const title = computed(() => {
 
       <!-- What will run: the parsed config, and what the track fixes. -->
       <div class="summary">
-        <div class="summary-row">
+        <div v-if="mode === 'command'" class="summary-row">
           <span class="summary-label muted">{{ t('baselineHub.submit.willRun') }}</span>
           <span>
             <ConfigChips v-if="parsedKeys.length" :config="parsedArgs" :keys="parsedKeys"
@@ -297,14 +340,18 @@ const title = computed(() => {
             <span class="mono">{{ track.model_path }}</span>
             · {{ t('baselineHub.submit.servedAs') }}
             <span class="mono">{{ track.served_model_name }}</span>
-            · {{ cardsFromRows }} × {{ track.gpu_type }}<template v-if="nodeCount > 1">
-              ({{ perNodeCards }} × {{ nodeCount }} {{ t('baselineHub.submit.nodes') }})</template>
+            <template v-if="mode === 'command'">
+              · {{ cardsFromRows }} × {{ track.gpu_type }}
+              <template v-if="nodeCount > 1">({{ perNodeCards }} × {{ nodeCount }} {{ t('baselineHub.submit.nodes') }})</template>
+            </template>
+            <template v-else> · {{ track.gpu_type }}</template>
             <template v-if="track.precision"> · {{ track.precision }}</template>
             <template v-if="track.benchmark_slug"> · {{ t('baselineHub.detail.benchmark') }}
               <span class="mono">{{ track.benchmark_slug }}</span></template>
           </span>
         </div>
-        <div v-for="r in trackReport?.replaced ?? []" :key="r" class="muted tiny replaced">
+        <p v-if="mode === 'recipe'" class="muted tiny">{{ t('baselineHub.recipe.resources') }} {{ t('baselineHub.recipe.servedHint') }}</p>
+        <div v-for="r in mode === 'command' ? trackReport?.replaced ?? [] : []" :key="r" class="muted tiny replaced">
           ↺ {{ r }}
         </div>
       </div>
@@ -324,7 +371,7 @@ const title = computed(() => {
       </el-form-item>
 
       <el-collapse v-model="advanced" class="advanced">
-        <el-collapse-item name="launch">
+        <el-collapse-item v-if="mode === 'command'" name="launch">
           <template #title><span>{{ t('baselineHub.submit.launchGroup') }}</span><span v-if="groupCounts.launch" class="group-count">{{ t('baselineHub.submit.configuredCount', { n: groupCounts.launch }) }}</span></template>
 
           <div class="pane-head">
@@ -429,7 +476,7 @@ const title = computed(() => {
           </template>
 
         </el-collapse-item>
-        <el-collapse-item name="placement" data-field="placement">
+        <el-collapse-item v-if="mode === 'command'" name="placement" data-field="placement">
           <template #title><span>{{ t('baselineHub.submit.placement') }}</span><span v-if="groupCounts.placement" class="group-count">{{ t('baselineHub.submit.configuredCount', { n: groupCounts.placement }) }}</span></template>
           <template v-if="!track">
             <div class="grid-3">
@@ -570,7 +617,8 @@ const title = computed(() => {
 
     <template #footer>
       <div class="submit-footer">
-      <span class="submit-summary">{{ cardsFromRows }} × {{ track?.gpu_type || form.gpu_type || 'GPU' }}</span>
+      <span v-if="mode === 'command'" class="submit-summary">{{ cardsFromRows }} × {{ track?.gpu_type || form.gpu_type || 'GPU' }}</span>
+      <span v-else class="submit-summary">{{ t('baselineHub.recipe.yaml') }} · {{ track?.gpu_type || 'GPU' }}</span>
       <el-button v-if="dirty" text :disabled="busy || uncertain" @click="discardAndClose">{{ text('放弃草稿', 'Discard draft') }}</el-button>
       <el-button :disabled="busy" @click="requestClose()">{{ t('common.close') }}</el-button>
       <el-button type="primary" :loading="busy" :disabled="uncertain" @click="submitWithValidation">
@@ -583,6 +631,19 @@ const title = computed(() => {
 </template>
 
 <style scoped>
+.bfcl-scan {
+  padding: 12px 16px;
+  margin-bottom: 16px;
+  border: 1px solid var(--el-border-color);
+  border-radius: 6px;
+}
+.bfcl-inputs {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px 20px;
+}
+.bfcl-inputs > p { flex-basis: 100%; margin-top: 0; }
+
 .suggestion-button { border: 0; background: none; padding: 0; font: inherit; color: var(--el-color-primary); cursor: pointer; }
 .group-count { color: var(--autotune-muted); font-size: 13px; font-weight: 400; margin-left: 12px; }
 .validation-message { margin-bottom: 16px; }

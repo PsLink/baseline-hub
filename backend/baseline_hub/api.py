@@ -6,7 +6,7 @@ from urllib.parse import quote
 from fastapi import APIRouter, Depends, Path, Request
 
 from baseline_hub.sessions import current_session, db_session
-from baseline_hub.submission_commands import Entry, create_submission
+from baseline_hub.submission_commands import create_submission, validate_entry
 from baseline_hub.upstream import authorized, call
 
 router = APIRouter(prefix="/platform", tags=["platform hub"])
@@ -28,13 +28,13 @@ def track(slug: Slug, request: Request, session=Depends(current_session), db=Dep
 @router.post("/tracks/{slug}/submissions", status_code=201)
 def submit(
     slug: Slug,
-    body: Entry,
+    body: dict,
     request: Request,
     session=Depends(current_session),
     db=Depends(db_session),
 ):
     with authorized(request, session, db) as http:
-        return create_submission(http, slug, body)
+        return create_submission(http, slug, validate_entry(body))
 
 
 @router.get("/submissions/{ident}")

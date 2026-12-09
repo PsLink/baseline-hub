@@ -516,6 +516,9 @@ export interface CatalogExportPreview {
     id: string
     version: string
     role: string
+    gpu_type: string
+    /** Empty when requires.gpus is zero; no gpuProduct may be submitted. */
+    gpu_product: string[]
     /** new | updated (the next version of a published variant) | unchanged (no file). */
     status: string
     path: string
@@ -526,6 +529,7 @@ export interface CatalogExportPreview {
     /** Its gain over the baseline, in percent, when measured. */
     uplift: number | null
   }[]
+  gpu_products: Record<string, string[]>
   metadata: Record<string, unknown>
   /** kind: variant | metadata | report */
   files: { path: string; kind: string; text: string }[]

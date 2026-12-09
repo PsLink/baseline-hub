@@ -1,6 +1,6 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { effectScope, ref } from 'vue'
+import { computed, effectScope, ref } from 'vue'
 import { useSubmissionDraft } from '../src/features/hub/composables/useSubmissionDraft.ts'
 
 const flush = () => new Promise(resolve => setImmediate(resolve))
@@ -26,7 +26,7 @@ const track = () => ({
 
 function setup(t, options = {}) {
   const calls = [], submitted = [], errors = [], warnings = []
-  const open = ref(options.open ?? true)
+  const open = options.openRef ?? ref(options.open ?? true)
   const trackRef = ref(options.track ?? null)
   const resubmitOf = ref(options.resubmitOf ?? null)
   const scope = effectScope()
@@ -43,7 +43,7 @@ function setup(t, options = {}) {
     t: key => key,
     notify: { error: value => errors.push(value), warning: value => warnings.push(value) },
     errorText: (error, fallback) => error.message || fallback,
-    onSubmitted: id => submitted.push(id),
+    onSubmitted: options.onSubmitted ?? (id => submitted.push(id)),
   }))
   t.after(() => scope.stop())
   return { ...draft, open, trackRef, resubmitOf, calls, submitted, errors, warnings, dispose: () => scope.stop() }
@@ -160,6 +160,27 @@ test('server errors are uncertain but validation errors permit retry', async t =
     await d.submit()
     assert.equal(d.uncertain.value, uncertain)
   }
+})
+
+test('an accepted recipe is not reported as a failed request when its success handler throws', async t => {
+  // As in the dialog's v-model, emitting close need not update the prop until
+  // the parent renders. The error must not depend on that render timing.
+  const open = computed({ get: () => true, set: () => {} })
+  const failure = new Error('success handler failed')
+  const d = setup(t, {
+    track: track(), openRef: open,
+    onSubmitted: () => { throw failure },
+  })
+  d.mode.value = 'recipe'
+  d.form.value.name = 'Recipe'
+  d.form.value.recipe_text = 'engine: vllm\nvalues: {}\n'
+
+  await assert.rejects(d.submit(), error => error === failure)
+  assert.equal(d.calls.length, 1)
+  assert.equal(d.uncertain.value, false)
+  assert.deepEqual(d.errors, [])
+  assert.deepEqual(d.warnings, [])
+  assert.equal(d.busy.value, false)
 })
 
 test('resubmission initializes immediately and uses version endpoint without immutable identity', async t => {
@@ -414,4 +435,208 @@ test('a prefilled version with a different verified engine starts clean', async 
   await flush()
   assert.equal(d.form.value.engine, 'vllm')
   assert.equal(d.dirty.value, false)
+})
+
+const recipeYaml = '# keep comment\nengine: vllm\nchart:\n  name: vllm\nvalues:\n  commandOverride:\n    - bash\n    - -c\n    - |\n      echo "${POD_IP}"\n'
+
+test('recipe submission keeps exact YAML and ignores hidden invalid command JSON', async t => {
+  const d = setup(t, { track: track() })
+  d.form.value.name = 'Recipe'
+  d.form.value.argsText = '{'
+  d.form.value.command = 'stale command'
+  d.mode.value = 'recipe'
+  d.form.value.recipe_text = recipeYaml
+  d.form.value.recipe_source = 'model/variant'
+  await d.submit()
+  assert.equal(d.calls.length, 1)
+  const { body } = d.calls[0]
+  assert.equal(body.recipe_text, recipeYaml)
+  assert.equal(body.recipe_source, 'model/variant')
+  for (const key of ['image', 'command', 'engine_args', 'extra_env', 'extra_volumes', 'machine_count', 'service_port']) {
+    assert.equal(key in body, false, key)
+  }
+})
+
+test('recipe and command drafts survive mode switches and reopen', async t => {
+  const d = setup(t, { track: track() })
+  d.form.value.command = 'my command'
+  d.mode.value = 'recipe'
+  d.form.value.recipe_text = recipeYaml
+  d.open.value = false
+  d.open.value = true
+  assert.equal(d.mode.value, 'recipe')
+  assert.equal(d.form.value.recipe_text, recipeYaml)
+  d.mode.value = 'command'
+  assert.equal(d.form.value.command, 'my command')
+})
+
+test('recipe syntax errors prevent a write and target the YAML editor', async t => {
+  const d = setup(t, { track: track() })
+  d.mode.value = 'recipe'
+  d.form.value.recipe_text = 'values: [broken'
+  await d.submit()
+  assert.equal(d.calls.length, 0)
+  assert.equal(d.validationTarget.value, 'recipe_text')
+})
+
+test('recipe evolution restores saved recipe and sends no source or launch defaults', async t => {
+  const d = setup(t, { track: track(), resubmitOf: entry({
+    recipe: { engine: 'vllm', chart: { name: 'vllm' }, values: { commandOverride: ['bash', '-c', 'echo hi'] } },
+    recipe_source: 'model/variant',
+  }) })
+  assert.equal(d.mode.value, 'recipe')
+  assert.match(d.form.value.recipe_text, /commandOverride:/)
+  await d.submit()
+  assert.equal(d.calls[0].url, '/baseline-hub/submissions/7/resubmit')
+  for (const key of ['recipe_source', 'machine_count', 'engine_args', 'extra_env', 'extra_volumes']) {
+    assert.equal(key in d.calls[0].body, false, key)
+  }
+})
+
+test('pending command parsing cannot rewrite a recipe draft', async t => {
+  const compile = deferred()
+  const d = setup(t, { track: track(), post: url => url.endsWith('/parse') ? compile.promise : { data: { id: 9 } } })
+  inputCommand(d)
+  const pending = d.submit()
+  d.mode.value = 'recipe'
+  d.form.value.recipe_text = recipeYaml
+  compile.resolve({ data: { engine_args: { tp: 16 }, image: 'other', track: { image_verified: true } } })
+  await pending
+  assert.equal(d.calls.length, 1)
+  assert.equal(d.form.value.recipe_text, recipeYaml)
+  assert.equal(d.form.value.image, 'verified:image')
+})
+
+test('copying a historical recipe keeps its entire structured config and source', async t => {
+  const prior = entry({ recipe: { engine: 'vllm', values: {
+    lws: { size: 2 }, resources: { limits: { 'volcano.sh/Ascend910B4-1': '8' } },
+    commandOverride: ['bash', '-c', 'echo "${POD_IP}"'],
+  } }, recipe_source: 'model/variant' })
+  const d = setup(t, { track: track(), get: async () => ({ data: [prior] }) })
+  await flush()
+  d.startFrom(prior.id)
+  assert.equal(d.mode.value, 'recipe')
+  assert.equal(d.form.value.recipe_source, 'model/variant')
+  assert.match(d.form.value.recipe_text, /volcano.sh\/Ascend910B4-1/)
+  await d.submit()
+  assert.equal(d.calls[0].body.recipe_source, 'model/variant')
+  assert.match(d.calls[0].body.recipe_text, /\$\{POD_IP\}/)
+})
+
+test('explicit recipe image overrides are sent without changing command image', async t => {
+  const d = setup(t, { track: track() })
+  d.mode.value = 'recipe'
+  d.form.value.recipe_text = recipeYaml
+  d.form.value.recipe_image = 'verified:override'
+  await d.submit()
+  assert.equal(d.calls[0].body.image, 'verified:override')
+  assert.equal(d.form.value.image, 'verified:image')
+})
+
+test('discarding a recipe draft clears a suspended dirty command', async t => {
+  const d = setup(t, { track: track() })
+  inputCommand(d)
+  d.mode.value = 'recipe'
+  d.discardDraft()
+  assert.equal(d.mode.value, 'command')
+  await d.submit()
+  assert.equal(d.calls.filter(call => call.url.endsWith('/submissions')).length, 1)
+  assert.equal(d.calls.length, 1)
+})
+
+test('mode switches preserve pending JSON edits across later image changes', async t => {
+  const d = setup(t, { track: track() })
+  d.argRows.value = [{ key: 'tp', mode: 'text', value: '8', on: true }]
+  d.onUiEdit()
+  d.form.value.argsText = '{"tp":16}'
+  d.form.value.envText = '{"CUSTOM":"new"}'
+  d.form.value.volumesText = '{"/cache":"/cache:ro"}'
+  d.onArgsText()
+  d.onEnvText()
+  d.onVolumesText()
+  d.mode.value = 'recipe'
+  d.mode.value = 'command'
+  d.form.value.image = 'new:image'
+  d.onUiEdit()
+  await d.submit()
+  assert.deepEqual(d.calls[0].body.engine_args, { tp: '16' })
+  assert.deepEqual(d.calls[0].body.extra_env, { CUSTOM: 'new' })
+  assert.deepEqual(d.calls[0].body.extra_volumes, { '/cache': '/cache:ro' })
+})
+
+test('switching modes preserves invalid JSON until the user corrects it', async t => {
+  const d = setup(t, { track: track() })
+  d.form.value.argsText = '{broken'
+  d.onArgsText()
+  d.mode.value = 'recipe'
+  d.mode.value = 'command'
+  d.onUiEdit()
+  assert.equal(d.form.value.argsText, '{broken')
+  await d.submit()
+  assert.equal(d.calls.length, 0)
+})
+
+test('a newly parsed complete command replaces previously invalid JSON', async t => {
+  const d = setup(t, { track: track() })
+  d.form.value.argsText = '{broken'
+  d.onArgsText()
+  d.mode.value = 'recipe'
+  d.mode.value = 'command'
+  inputCommand(d)
+  await d.submit()
+  assert.equal(d.calls.length, 2)
+  assert.equal(d.calls[1].body.engine_args.tp, '8')
+  assert.equal(d.jsonBad.value.args, false)
+})
+
+const frozenScan = { mode: 'linear', min: 4, max: 18, points: 5,
+  resolved_concurrencies: [4, 8, 11, 15, 18], sampling_version: 1, benchmark_config_hash: 'frozen' }
+const bfclGet = async url => ({ data: url.endsWith('/benchmark')
+  ? { modules: [{ module_name: 'bfcl_v4' }] } : [] })
+
+test('standalone BFCL enables scan submission for a new track entry', async t => {
+  const d = setup(t, { track: track(), get: bfclGet })
+  await flush()
+  assert.equal(d.canScan.value, true)
+  Object.assign(d.form.value, { name: 'Scan', scanEnabled: true, scanMin: 4, scanMax: 18, scanPoints: 5 })
+  assert.deepEqual(d.scanPoints.value, [4, 8, 11, 15, 18])
+  await d.submit()
+  assert.deepEqual(d.calls.at(-1).body.bfcl_sweep, { mode: 'linear', min: 4, max: 18, points: 5 })
+})
+
+test('BFCL evolution restores only editable plan fields and explicitly clears a disabled scan', async t => {
+  const d = setup(t, { track: track(), get: bfclGet,
+    resubmitOf: entry({ track_id: 3, bfcl_sweep: frozenScan }) })
+  await flush()
+  assert.equal(d.form.value.scanEnabled, true)
+  assert.equal(d.form.value.scanMin, 4)
+  d.form.value.scanEnabled = false
+  await d.submit()
+  assert.equal(d.calls.at(-1).body.bfcl_sweep, null)
+})
+
+test('BFCL recipe evolution sends plan without frozen fields or launch defaults', async t => {
+  const d = setup(t, { track: track(), get: bfclGet,
+    resubmitOf: entry({ track_id: 3, bfcl_sweep: frozenScan }) })
+  await flush()
+  d.mode.value = 'recipe'
+  d.form.value.recipe_text = 'engine: vllm\n'
+  await d.submit()
+  const body = d.calls.at(-1).body
+  assert.deepEqual(body.bfcl_sweep, { mode: 'linear', min: 4, max: 18, points: 5 })
+  assert.equal(body.recipe_text, 'engine: vllm\n')
+  assert.equal('engine_args' in body, false)
+})
+
+test('mixed BFCL benchmarks do not enable scans and invalid ranges prevent writes', async t => {
+  const mixed = setup(t, { track: track(), get: async () => ({ data: {
+    modules: [{ module_name: 'bfcl_v4' }, { module_name: 'perf_guidellm_sweep' }],
+  } }) })
+  const d = setup(t, { track: track(), get: bfclGet })
+  await flush()
+  assert.equal(mixed.canScan.value, false)
+  Object.assign(d.form.value, { scanEnabled: true, scanMin: 1, scanMax: 3, scanPoints: 5 })
+  await d.submit()
+  assert.equal(d.calls.length, 0)
+  assert.equal(d.validationTarget.value, 'bfcl')
 })

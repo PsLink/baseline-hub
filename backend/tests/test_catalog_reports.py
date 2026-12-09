@@ -57,3 +57,27 @@ def test_no_reference_allows_chosen_pair_but_export_waits_for_report(comparison)
     with pytest.raises(HTTPException) as exc:
         check_comparison(http, source(base=3, report=None), require_report=True)
     assert exc.value.status_code == 409
+
+
+def test_baseline_only_skips_report_but_still_checks_the_track_reference(comparison):
+    http, state = comparison
+    baseline = source(opts=(), report=None) | {"baseline_only": True}
+    assert check_comparison(http, baseline, require_report=True)["board"] == state["board"]
+    for invalid in (
+        baseline | {"report_id": 4},
+        source() | {"baseline_only": True},
+        source(base=3, opts=(), report=None) | {"baseline_only": True},
+    ):
+        with pytest.raises(HTTPException) as error:
+            check_comparison(http, invalid, require_report=True)
+        assert error.value.status_code == 422
+    state["board"][0]["is_reference"] = False
+    check_comparison(http, source(base=3, opts=(), report=None) | {"baseline_only": True})
+
+
+@pytest.mark.parametrize("variants", [[], [{"run_id": 1, "role": "optimized"}]])
+def test_baseline_only_is_validated_without_a_track(comparison, variants):
+    http, _ = comparison
+    with pytest.raises(HTTPException) as error:
+        check_comparison(http, {"baseline_only": True, "variants": variants})
+    assert error.value.status_code == 422

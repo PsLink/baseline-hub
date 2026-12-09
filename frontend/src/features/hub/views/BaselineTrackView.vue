@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import BfclResults from '../components/BfclResults.vue'
 /** One track: its rules at a glance (model, gate, benchmark, entries,
  *  baseline, budget), the config that currently leads, and — a tab down —
  *  the whole board, the entries still on their way and the full rules.
@@ -15,9 +16,10 @@ import { inLineLabel, queueTooltip as queueTooltipOf } from '../utils/queue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { computed, onMounted, ref, toRefs, watch } from 'vue'
 import { filterBoardRows, formatRankingValue, hasQualityAssessment, qualityVerdict } from '../utils/board'
+import { boardTtftStatistic } from '../utils/bfcl'
 import { useRoute, useRouter } from 'vue-router'
 import { api, ownsSubmission } from '@/plugins/api'
-import { type BaselineSubmission, type BaselineTrackDetail, type BenchmarkYaml, type ParamsRollout, type FlagSpec, type MachineWeights, type TrackBenchmarkLive, type TrackBoardRow, type TrackQualityCell, type TrackReferencePlan, type TrackTemplate } from '../types'
+import { type BaselineSubmission, type BaselineTrackDetail, type BenchmarkModule, type BenchmarkYaml, type ParamsRollout, type FlagSpec, type MachineWeights, type TrackBenchmarkLive, type TrackBoardRow, type TrackQualityCell, type TrackReferencePlan, type TrackScenario, type TrackTemplate } from '../types'
 import { Aim, Cpu, Document, Medal, Timer, Trophy } from '@element-plus/icons-vue'
 import { BackLink, CatalogExportDialog, FactTile, PluginSlot, type CatalogCandidate } from '@/plugins/api'
 import BaselineSubmitDialog from '../components/BaselineSubmitDialog.vue'
@@ -148,12 +150,17 @@ const template = computed(
 )
 
 /** Scenario columns, in the order they first appear on the board. */
-const scenarioLabels = computed(() => {
-  const seen: string[] = []
-  for (const row of board.value)
-    for (const s of row.scenarios) if (!seen.includes(s.label)) seen.push(s.label)
-  return seen
+const rawTpmByScenario = computed(() => {
+  const columns = new Map<string, boolean>()
+  for (const row of board.value) {
+    for (const item of row.scenarios) {
+      if (!columns.has(item.label)) columns.set(item.label, item.kind === 'bfcl')
+      if (track.value?.ranking_metric === `${item.key}.total_tpm_card_norm`) columns.set(item.label, false)
+    }
+  }
+  return columns
 })
+const scenarioLabels = computed(() => [...rawTpmByScenario.value.keys()])
 function scenario(row: TrackBoardRow, label: string) {
   return row.scenarios.find((s) => s.label === label) ?? null
 }
@@ -195,8 +202,9 @@ function qualityGate(cell: TrackQualityCell | null): string {
   const gate = parts.length ? ` (${parts.join(', ')})` : ''
   return `${cell.key}${gate}`
 }
-function first(row: TrackBoardRow) {
-  return row.scenarios[0] ?? null
+const boardDetailLabel = computed(() => selectedScenario.value || scenarioLabels.value[0] || '')
+function boardDetailScenario(row: TrackBoardRow) {
+  return scenario(row, boardDetailLabel.value)
 }
 const pending = computed(() => (track.value?.entries ?? []).filter((e) => e.status !== 'measured'))
 const staleRows = computed(() => (track.value?.board ?? []).filter((r) => r.stale_benchmark))
@@ -240,6 +248,9 @@ function fmtTpm(v: number | null | undefined): string {
 function fmt1(v: number | null | undefined): string {
   return v == null ? '—' : v.toFixed(1)
 }
+function fmtPercent(v: number | null | undefined): string {
+  return v == null ? '—' : `${Number((v * 100).toFixed(4))}%`
+}
 function fmtSec(ms: number | null | undefined): string {
   return ms == null ? '—' : `${(ms / 1000).toFixed(1)} s`
 }
@@ -262,19 +273,37 @@ function scenarioText(m: { label?: string; input_tokens: number | null; output_t
   if (m.input_tokens == null && m.label) return m.label
   return `${tokens(m.input_tokens)} in + ${tokens(m.output_tokens)} out`
 }
+const bfclRanking = computed(() => {
+  const [module, metric] = (track.value?.ranking_metric ?? '').split('.')
+  if (module.split('#')[0] !== 'bfcl_v4') return null
+  if (metric === 'total_tpm_card_norm') return t('baselineHub.bfcl.normalizedRanking')
+  if (metric === 'total_tpm') return t('baselineHub.bfcl.rawRanking')
+  return metricLabel(track.value?.ranking_metric ?? '', locale.value)
+})
 const rankedBy = computed(() => {
   const m = track.value?.ranking_metric ?? ''
+  if (bfclRanking.value) return bfclRanking.value
   if (m.endsWith('total_tpm_card_norm')) return t('baselineHub.rules.rankedByTpm')
   if (m.endsWith('output_tpm_card_norm')) return t('baselineHub.rules.rankedByOutput')
   return m || t('baselineHub.rules.rankedByScore')
 })
 const rankedByShort = computed(() => {
   const m = track.value?.ranking_metric ?? ''
+  if (bfclRanking.value) return rankingLabel.value
   if (m.endsWith('total_tpm_card_norm')) return t('baselineHub.fact.rankedByTpm')
   if (m.endsWith('output_tpm_card_norm')) return t('baselineHub.fact.rankedByOutput')
   return m || t('baselineHub.fact.rankedByScore')
 })
-const ttftLabel = computed(() => `TTFT ${track.value?.slo.ttft_percentile ?? 'p50'}`)
+const ttftStatistic = computed(() => track.value?.slo.ttft_percentile ?? 'p50')
+function scenarioTtftStatistic(item: TrackScenario | null) {
+  return boardTtftStatistic(item, ttftStatistic.value)
+}
+function ttftLabel(statistic?: string) {
+  return statistic ? `TTFT ${statistic}` : 'TTFT'
+}
+const detailScenarios = computed(() => board.value.map(boardDetailScenario))
+const boardTtftLabel = computed(() => ttftLabel(detailScenarios.value.every(scenarioTtftStatistic) ? ttftStatistic.value : undefined))
+const hasBfclUptime = computed(() => detailScenarios.value.some(s => s?.kind === 'bfcl' && s.uptime != null))
 
 /** Quantization belongs to the model name (Qwen3.8-27B-FP8). When it is
  *  already there, the separate precision field is noise, not information. */
@@ -639,6 +668,27 @@ const benchLosses = computed(() =>
  *  have moved on from the template it was made from. */
 const liveScenarios = computed(() => (live.value?.modules ?? []).filter((m) => m.is_scenario))
 const liveQuality = computed(() => (live.value?.modules ?? []).filter((m) => !m.is_scenario))
+const liveBfcl = computed(() => (live.value?.modules ?? []).filter(m => m.module_name === 'bfcl_v4'))
+const hasBfcl = computed(() => live.value?.modules.length ? liveBfcl.value.length > 0
+  : !!template.value?.modules.some(m => m.module_name === 'bfcl_v4')
+    || !!track.value?.template?.startsWith('bfcl-') || !!bfclRanking.value)
+const standaloneBfcl = computed(() => hasBfcl.value && (
+  live.value?.modules.length ? live.value.modules.length === 1
+    : template.value?.modules.length ? template.value.modules.length === 1
+      : !!track.value?.template?.startsWith('bfcl-') || !!bfclRanking.value
+))
+const gateHint = computed(() => t(standaloneBfcl.value ? 'baselineHub.bfcl.gateHint' : 'baselineHub.rules.gateHint'))
+function bfclThresholds(mod: BenchmarkModule) {
+  return mod.metrics.filter(metric => metric.role === 'redline').flatMap(metric => {
+    const label = metricLabel(metric.key, locale.value)
+    const bound = metric.key === 'uptime' || /^accuracy(?:_|$)/.test(metric.key)
+      ? fmtPercent : (value: number) => String(value)
+    return [
+      ...(metric.min_val == null ? [] : [`${label} ≥ ${bound(metric.min_val)}`]),
+      ...(metric.max_val == null ? [] : [`${label} ≤ ${bound(metric.max_val)}`]),
+    ]
+  }).join(' · ')
+}
 function moduleGates(key: string): string {
   const mod = (live.value?.modules ?? []).find((m) => m.key === key)
   return (mod?.metrics ?? [])
@@ -1006,7 +1056,7 @@ onMounted(async () => {
       <FactTile :icon="Aim" :label="t('baselineHub.fact.gate')">
         <span class="mono">{{ track.gate_text }}</span>
         <template #sub>{{ rankedByShort }}</template>
-        <template #tip>{{ t('baselineHub.rules.gateHint') }}
+        <template #tip>{{ gateHint }}
 
 {{ t('baselineHub.rules.rankedBy') }}: {{ rankedBy }}</template>
       </FactTile>
@@ -1102,7 +1152,22 @@ onMounted(async () => {
           <details v-if="Object.keys(selectedConfig.extra_env).length || Object.keys(selectedConfig.extra_volumes).length" class="command"><summary>{{ locale === 'zh' ? '环境与挂载' : 'Environment and volumes' }}</summary><pre class="mono cmd">{{ JSON.stringify({ env: selectedConfig.extra_env, volumes: selectedConfig.extra_volumes }, null, 2) }}</pre></details>
         </section>
         <section v-if="selectedConfig.scenarios.length" class="drawer-section"><h2>{{ locale === 'zh' ? '场景结果' : 'Scenario results' }}</h2>
-          <div v-for="item in selectedConfig.scenarios" :key="item.key" class="drawer-scenario"><b>{{ item.label }}</b><span>{{ fmtTpm(item.tpm_card_norm) }} TPM@8</span><div class="muted">{{ ttftLabel }} {{ fmtSec(item.ttft_ms) }} · {{ fmt1(item.request_output_tps) }} tok/s · {{ t('baselineHub.winner.concurrent', { n: fmtConc(item.concurrency) }) }}</div></div>
+          <div v-for="item in selectedConfig.scenarios" :key="item.key" class="drawer-scenario">
+            <b>{{ item.label }}</b><span>{{ fmtTpm(item.tpm_card_norm) }} TPM@8</span>
+            <template v-if="item.kind === 'bfcl'">
+              <p class="muted">{{ t('baselineHub.bfcl.rawTpm') }} {{ fmtTpm(item.total_tpm) }}
+                · {{ metricLabel('accuracy', locale) }} {{ fmtPercent(item.accuracy) }}
+                · {{ t('baselineHub.bfcl.caseConcurrency') }} {{ fmtConc(item.case_concurrency) }}</p>
+              <p class="muted">{{ ttftLabel(scenarioTtftStatistic(item)) }} {{ fmtSec(item.ttft_ms) }}
+                · {{ fmt1(item.request_output_tps) }} {{ t('baselineHub.winner.perReq') }}
+                · {{ t('baselineHub.bfcl.uptime') }} {{ fmtPercent(item.uptime) }}</p>
+              <BfclResults :levels="item.levels ?? []" :concurrency="item.case_concurrency"
+                :ttft-statistic="scenarioTtftStatistic(item)"
+                :complete="item.sweep_complete" :canceled="item.sweep_canceled" :completed="item.sweep_points_completed"
+                :planned="item.sweep_points_planned" :stop-reason="item.sweep_stop_reason" />
+            </template>
+            <div v-else class="muted">{{ ttftLabel(ttftStatistic) }} {{ fmtSec(item.ttft_ms) }} · {{ fmt1(item.request_output_tps) }} tok/s · {{ t('baselineHub.winner.concurrent', { n: fmtConc(item.concurrency) }) }}</div>
+          </div>
         </section>
         <section v-if="hasQualityChecks" class="drawer-section"><h2>{{ t('baselineHub.detail.quality') }}</h2>
           <p v-if="!selectedConfig.quality.length" class="muted">{{ locale === 'zh' ? '此结果未返回质量报告。' : 'No quality report was returned for this result.' }}</p>
@@ -1130,7 +1195,9 @@ onMounted(async () => {
         <p v-if="performanceOnly" class="muted quality-not-configured">{{ locale === 'zh' ? '本赛道未配置输出质量检查，仅评测性能。' : 'This track evaluates performance; no output quality checks are configured.' }}</p>
         <div class="board-toolbar">
           <el-input v-model="boardSearch" clearable @update:model-value="resetBoardPage" :aria-label="locale === 'zh' ? '搜索提交' : 'Search entries'" :placeholder="locale === 'zh' ? '搜索配置、提交人或引擎' : 'Search configurations, contributors or engines'" />
-          <el-select v-if="scenarioLabels.length > 1 && !showBoardDetails" v-model="selectedScenario" clearable :aria-label="locale === 'zh' ? '对比场景' : 'Compare scenario'" :placeholder="locale === 'zh' ? '对比场景（可选）' : 'Compare a scenario (optional)'">
+          <el-select v-if="scenarioLabels.length > 1" v-model="selectedScenario" clearable
+            :aria-label="locale === 'zh' ? '对比场景' : 'Compare scenario'"
+            :placeholder="showBoardDetails ? boardDetailLabel : (locale === 'zh' ? '对比场景（可选）' : 'Compare a scenario (optional)')">
             <el-option v-for="label in scenarioLabels" :key="label" :label="label" :value="label" />
           </el-select>
         </div>
@@ -1181,17 +1248,20 @@ onMounted(async () => {
             <template #default="{ row }"><el-button link :type="qualityVerdict(row.quality) === 'failed' ? 'danger' : 'primary'" @click="selectedConfig = row">{{ qualityLabel(row) }}</el-button></template>
           </el-table-column>
           <el-table-column v-for="label in visibleScenarioLabels" :key="label"
-            :label="t('baselineHub.board.tpm', { label })" width="140" align="right">
+            :label="rawTpmByScenario.get(label) ? `${label} · ${t('baselineHub.bfcl.rawTpm')}` : t('baselineHub.board.tpm', { label })" width="140" align="right">
             <template #default="{ row }">
               <span class="mono" :class="scenario(row, label)?.meets_gate === false ? 'missed' : ''">
-                {{ fmtTpm(scenario(row, label)?.tpm_card_norm) }}</span>
+                {{ fmtTpm(rawTpmByScenario.get(label) ? scenario(row, label)?.total_tpm : scenario(row, label)?.tpm_card_norm) }}</span>
             </template>
           </el-table-column>
           <el-table-column v-if="showBoardDetails" :label="t('baselineHub.board.perRequest')" width="130" align="right">
-            <template #default="{ row }"><span class="mono">{{ fmt1(first(row)?.request_output_tps) }}</span></template>
+            <template #default="{ row }"><span class="mono">{{ fmt1(boardDetailScenario(row)?.request_output_tps) }}</span></template>
           </el-table-column>
-          <el-table-column v-if="showBoardDetails" :label="ttftLabel" width="100" align="right">
-            <template #default="{ row }"><span class="mono">{{ fmtSec(first(row)?.ttft_ms) }}</span></template>
+          <el-table-column v-if="showBoardDetails" :label="boardTtftLabel" width="100" align="right">
+            <template #default="{ row }"><span class="mono">{{ fmtSec(boardDetailScenario(row)?.ttft_ms) }}</span></template>
+          </el-table-column>
+          <el-table-column v-if="showBoardDetails && hasBfclUptime" :label="t('baselineHub.bfcl.uptime')" width="100" align="right">
+            <template #default="{ row }"><span class="mono">{{ fmtPercent(boardDetailScenario(row)?.uptime) }}</span></template>
           </el-table-column>
           <el-table-column v-for="col in (showBoardDetails ? qualityColumns : [])" :key="col.key"
             :label="col.header" :width="col.kind === 'module' ? 110 : 110"
@@ -1213,7 +1283,9 @@ onMounted(async () => {
             </template>
           </el-table-column>
           <el-table-column v-if="showBoardDetails" :label="t('baselineHub.board.conc')" width="70" align="right">
-            <template #default="{ row }"><span class="mono">{{ fmtConc(first(row)?.concurrency) }}</span></template>
+            <template #default="{ row }">
+              <span class="mono">{{ fmtConc(boardDetailScenario(row)?.case_concurrency ?? boardDetailScenario(row)?.concurrency) }}</span>
+            </template>
           </el-table-column>
           <el-table-column v-if="showBoardDetails" :label="t('baselineHub.cards')" width="70" align="right">
             <template #default="{ row }">{{ row.gpu_count }}</template>
@@ -1342,7 +1414,15 @@ onMounted(async () => {
           </dd>
           <dt>{{ t('baselineHub.rules.gate') }}</dt>
           <dd><span class="gate mono">{{ track.gate_text }}</span>
-            <InfoHint :width="380">{{ t('baselineHub.rules.gateHint') }}</InfoHint></dd>
+            <InfoHint :width="380">{{ gateHint }}</InfoHint></dd>
+          <dt v-if="hasBfcl">{{ t('baselineHub.bfcl.rules') }}</dt>
+          <dd v-if="hasBfcl">
+            <div v-for="mod in liveBfcl" :key="mod.key" class="quality-mod">
+              <span v-if="liveBfcl.length > 1" class="mono">{{ mod.label || mod.key }}</span>
+              <span>{{ bfclThresholds(mod) || t('baselineHub.rules.notGated') }}</span>
+            </div>
+            <span v-if="!liveBfcl.length" class="muted">{{ t('baselineHub.bfcl.rulesUnavailable') }}</span>
+          </dd>
           <dt>{{ t('baselineHub.rules.scenarios') }}</dt>
           <dd>
             <template v-if="liveScenarios.length">

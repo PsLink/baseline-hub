@@ -120,6 +120,17 @@ class Provider:
         raise AssertionError(path)
 
 
+def test_queued_legacy_variant_requires_review_before_github_writes(jobs):
+    session, job, _ = jobs
+    job.files = [{"path": "models/demo/base.yaml", "kind": "variant",
+                  "text": "values: {hostNetwork: true}\n"}]
+    github = Provider()
+    with pytest.raises(pub.PublishingError, match="重新预览") as error:
+        pub.execute(session, job, github)
+    assert error.value.status == "needs_review"
+    assert all(method == "GET" for method, _, _ in github.calls)
+
+
 def test_single_commit_and_pr_retry_is_idempotent(jobs):
     session, job, _ = jobs
     github = Provider()

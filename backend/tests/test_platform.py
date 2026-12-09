@@ -1,6 +1,7 @@
 """User journeys against the unpatched AutoTune contract, with real Hub sessions."""
 
 import json
+import xml.etree.ElementTree as ET
 from urllib.parse import parse_qs, urlsplit
 
 import httpx
@@ -499,7 +500,12 @@ def test_original_autoreport_actions_are_supported_without_settings_access(platf
 
 @pytest.mark.parametrize("mime,payload", [
     ("text/html", b"<script>alert(1)</script>"),
-    ("image/svg+xml", b'<svg onload="alert(1)"/>'),
+    ("image/svg+xml", b'<svg xmlns="http://www.w3.org/2000/svg" onload="alert(1)"/>'),
+    ("image/svg+xml", b'<svg xmlns="http://www.w3.org/2000/svg"><script/></svg>'),
+    ("image/svg+xml", b'<svg xmlns="http://www.w3.org/2000/svg" fill="url(https://example.org)"/>'),
+    ("image/svg+xml", b'<!DOCTYPE svg><svg xmlns="http://www.w3.org/2000/svg"/>'),
+    ("image/svg+xml", b'<?xml-stylesheet href="x.css"?><svg xmlns="http://www.w3.org/2000/svg"/>'),
+    ("image/svg+xml", b'<svg xmlns="http://www.w3.org/2000/svg">'),
     ("image/png", b"<script>alert(1)</script>"),
 ])
 def test_report_assets_reject_active_or_mislabeled_content(platform, mime, payload):
@@ -509,6 +515,27 @@ def test_report_assets_reject_active_or_mislabeled_content(platform, mime, paylo
     response = client.get("/api/platform/api/agent/v1/reports/1/assets/chart.png")
     assert response.status_code == 415
     assert payload not in response.content
+
+
+def test_report_static_svg_is_displayed_inline(platform):
+    client, _, _, state, _ = platform
+    sign_in(client)
+    payload = (
+        '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 900 336" role="img">'
+        '<g pointer-events="none"><title>BFCL</title>'
+        '<polyline points="1,2 3,4" fill="none" stroke="#fff"/>'
+        '<text x="10" text-anchor="middle">准确率</text></g></svg>'
+    )
+    state.update(asset=payload.encode(), asset_type="image/svg+xml")
+    response = client.get("/api/platform/api/agent/v1/reports/48/assets/bfcl-1-zh.svg")
+    assert response.status_code == 200
+    assert ET.canonicalize(response.content, rewrite_prefixes=True) == ET.canonicalize(
+        payload, rewrite_prefixes=True
+    )
+    assert response.headers["content-type"] == "image/svg+xml"
+    assert response.headers["content-disposition"] == "inline"
+    assert response.headers["x-content-type-options"] == "nosniff"
+    assert "sandbox" in response.headers["content-security-policy"]
 
 
 def test_report_raster_assets_keep_bytes_and_safe_headers(platform):

@@ -1,6 +1,7 @@
 import { computed, onScopeDispose, ref, toRef, watch, type Ref } from 'vue'
 import type { AxiosInstance } from 'axios'
 import type { CatalogExportPreview, CatalogInput } from '../api/client.ts'
+import { exportWarningAdvice } from './exportWarnings.ts'
 import { createComparisonReportFlow } from '../../features/autoreport/comparisonReport.ts'
 
 export interface CatalogCandidate {
@@ -19,6 +20,9 @@ interface Row extends CatalogCandidate {
   id: string
   /** The image tag to publish when the run's image was named by digest alone. */
   imageTag: string
+  gpuProduct: string[] | null
+  hasAccelerators: boolean
+  gpuOptions: string[]
 }
 
 export interface CatalogExportProps {
@@ -40,6 +44,7 @@ export function useCatalogExport(props: CatalogExportProps, options: {
   wait?: () => Promise<void>
 }) {
   const { api, t, text, errorText } = options
+  const baselineOnly = ref(false)
   const baselineRun = ref<number | null>(null)
   const optimizedRun = ref<number | null>(null)
   const reports = createComparisonReportFlow(api, { text, wait: options.wait })
@@ -55,6 +60,7 @@ export function useCatalogExport(props: CatalogExportProps, options: {
   const rows = ref<Row[]>([])
   const name = ref('')
   const hf = ref('')
+  let matchedHf = ''
   const displayName = ref('')
   const description = ref('')
   const family = ref('')
@@ -66,8 +72,6 @@ export function useCatalogExport(props: CatalogExportProps, options: {
   const includeVolumes = ref(false)
   /** null = automatic: 90 minutes, raised to 3x the measured load when longer. */
   const startupMinutes = ref<number | null>(null)
-  /** Empty = the node label of the card each config was measured on. */
-  const gpuProduct = ref('')
   /** A saved report comparing exactly these runs; a tuning result needs one. */
   const reportId = ref<number | null>(null)
   const advanced = ref<string[]>([])
@@ -83,17 +87,27 @@ export function useCatalogExport(props: CatalogExportProps, options: {
   const hfSuggestion = ref('')
   const catalogStatus = ref('')
 
-  const picked = computed(() => rows.value.filter((r) => r.picked))
-  const baselineCandidates = computed(() => rows.value.filter(r => r.run_id !== optimizedRun.value))
+  const picked = computed(() => rows.value.filter(r => baselineOnly.value
+    ? r.run_id === baselineRun.value : r.picked))
+  const baselineCandidates = computed(() => rows.value.filter(r => baselineOnly.value || r.run_id !== optimizedRun.value))
   const optimizedCandidates = computed(() => rows.value.filter(r =>
     r.canOptimize !== false && r.run_id !== baselineRun.value))
-  const ready = computed(() => props.trackSlug
+  const ready = computed(() => baselineOnly.value
+    ? rows.value.some(r => r.run_id === baselineRun.value)
+      && (!props.fixedBaselineRunId || baselineRun.value === props.fixedBaselineRunId)
+    : props.trackSlug
     ? rows.value.some(r => r.run_id === baselineRun.value)
       && optimizedCandidates.value.some(r => r.run_id === optimizedRun.value)
       && (!props.fixedBaselineRunId || baselineRun.value === props.fixedBaselineRunId)
     : picked.value.length > 0)
   function selectAvailablePair() {
     const initialBaseline = props.initial.find(row => row.role === 'baseline')?.run_id
+    if (baselineOnly.value) {
+      baselineRun.value = props.fixedBaselineRunId
+        ?? [baselineRun.value, initialBaseline].find(id => rows.value.some(row => row.run_id === id))
+        ?? rows.value[0]?.run_id ?? null
+      return
+    }
     const initialOptimized = props.initial.find(row => row.role === 'optimized')?.run_id
     const preferredBaseline = props.fixedBaselineRunId ?? baselineRun.value ?? initialBaseline
     const canOptimize = (id: number | null | undefined) => id !== props.fixedBaselineRunId
@@ -109,15 +123,16 @@ export function useCatalogExport(props: CatalogExportProps, options: {
     if (!canBaseline(baselineRun.value)) baselineRun.value = null
   }
   function syncPair() {
-    if (!props.trackSlug) return
+    if (!props.trackSlug && !baselineOnly.value) return
     for (const row of rows.value) {
-      row.role = row.run_id === baselineRun.value ? 'baseline' : row.run_id === optimizedRun.value ? 'optimized' : ''
+      row.role = row.run_id === baselineRun.value ? 'baseline' : !baselineOnly.value && row.run_id === optimizedRun.value ? 'optimized' : ''
       row.picked = !!row.role
     }
   }
   function changePair() {
     applying = true
     syncPair()
+    if (baselineOnly.value) defaultVariant.value = ''
     reportId.value = null
     reportFailed.value = false
     reportStatus.value = ''
@@ -137,8 +152,11 @@ export function useCatalogExport(props: CatalogExportProps, options: {
       role: old.get(candidate.run_id)?.role ?? initial.get(candidate.run_id) ?? '',
       id: old.get(candidate.run_id)?.id ?? '',
       imageTag: old.get(candidate.run_id)?.imageTag ?? '',
+      gpuProduct: old.get(candidate.run_id)?.gpuProduct ?? null,
+      hasAccelerators: old.get(candidate.run_id)?.hasAccelerators ?? false,
+      gpuOptions: old.get(candidate.run_id)?.gpuOptions ?? [],
     }))
-    if (props.trackSlug) {
+    if (props.trackSlug || baselineOnly.value) {
       const previousPair = `${baselineRun.value}:${optimizedRun.value}`
       selectAvailablePair()
       if (previousPair !== `${baselineRun.value}:${optimizedRun.value}`) changePair()
@@ -157,15 +175,18 @@ export function useCatalogExport(props: CatalogExportProps, options: {
     }
   }
 
+  const orderedRows = computed(() => [...picked.value].sort(
+    (a, b) => Number(b.role === 'baseline') - Number(a.role === 'baseline'),
+  ))
+  const gpuFields = computed(() => orderedRows.value.filter(row => row.hasAccelerators))
+
   function body() {
-    // The baseline first, then the rest in list order.
-    const order = [...picked.value].sort(
-      (a, b) => Number(b.role === 'baseline') - Number(a.role === 'baseline'),
-    )
     const list = (text: string) => text.split(',').map((s) => s.trim()).filter(Boolean)
     return {
-      variants: order.map((r) => ({
-        run_id: r.run_id, role: r.role, label: r.label, id: r.id.trim(), image_tag: r.imageTag.trim(),
+      baseline_only: baselineOnly.value,
+      variants: orderedRows.value.map((r) => ({
+        run_id: r.run_id, role: baselineOnly.value ? 'baseline' : r.role, label: r.label, id: r.id.trim(), image_tag: r.imageTag.trim(),
+        gpu_product: r.hasAccelerators ? r.gpuProduct ?? [] : [],
       })),
       name: name.value,
       hf: hf.value,
@@ -179,25 +200,39 @@ export function useCatalogExport(props: CatalogExportProps, options: {
       include_env: includeEnv.value,
       include_volumes: includeVolumes.value,
       startup_minutes: startupMinutes.value || null,
-      gpu_product: list(gpuProduct.value),
-      report_id: reportId.value || null,
+      report_id: baselineOnly.value ? null : reportId.value || null,
       ...(props.trackSlug ? { track_slug: props.trackSlug } : {}),
       env_categories: envCategories.value,
     }
   }
 
-  async function generateReport(retry = false) {
-    if (!alive || !open.value || loading.value || !ready.value) return
+  async function generateReport(retry = false, refresh = false): Promise<boolean | undefined> {
+    if (baselineOnly.value || !alive || !open.value || loading.value || !ready.value) return
     const current = ++loadSequence
     loading.value = true
     error.value = ''
     try {
-      const id = await reports.ensure({ retry })
+      const id = await reports.ensure({ retry, refresh })
       if (!id || current !== loadSequence || !open.value || !alive) return
       applying = true
       reportId.value = id
       applying = false
-      return await load()
+      const pending = load()
+      const previewSequence = loadSequence
+      const loaded = await pending
+      if (!loaded || previewSequence !== loadSequence || !open.value || !alive) return
+      const mismatch = `report ${id} was generated from a different comparison snapshot`
+      if (preview.value?.errors.includes(mismatch)) {
+        if (!refresh) {
+          preview.value = null
+          return await generateReport(retry, true)
+        }
+        preview.value.errors = preview.value.errors.map(message => message === mismatch
+          ? text('对比报告与当前测量快照不一致，请重新生成报告并预览。',
+            'The report no longer matches the current measurements. Generate the report and preview again.')
+          : message)
+      }
+      return loaded
     } catch (e) {
       if (current === loadSequence) error.value = errorText(e, t('catalogExport.failed'))
     } finally {
@@ -217,7 +252,11 @@ export function useCatalogExport(props: CatalogExportProps, options: {
     loading.value = true
     error.value = ''
     try {
-      const { data } = await api.post<CatalogExportPreview>('/catalog-export/preview', body())
+      const { data } = await api.post<CatalogExportPreview>('/catalog-export/preview', body()).catch(e => {
+        const data = e?.response?.data as CatalogExportPreview | undefined
+        if (data?.valid === false && Array.isArray(data.errors) && Array.isArray(data.variants)) return { data }
+        throw e
+      })
       if (current !== loadSequence || !open.value) return
       applying = true
       try {
@@ -225,18 +264,27 @@ export function useCatalogExport(props: CatalogExportProps, options: {
         hfSuggestion.value = data.hf_suggestion ?? ''
         catalogStatus.value = data.catalog
         preview.value = data
-        // Adopt what the server derived, so the form shows what the files say and
-        // every drafted field can be edited. A published model's confirmed HF
-        // identity is retained for publishing to a target with a different index.
-        // Suggestions for new models still require explicit confirmation.
         if (!name.value) name.value = data.name
-        if (data.existing && !hf.value) hf.value = data.hf
-        if (!displayName.value) displayName.value = data.display_name
-        if (!description.value) description.value = data.description
-        if (!family.value) family.value = data.family
-        if (!tags.value) tags.value = (data.tags ?? []).join(', ')
-        if (defaultVariant.value && !variantIds.value.includes(defaultVariant.value)) {
-          defaultVariant.value = ''
+        if (data.existing && !hf.value && data.hf) {
+          matchedHf = data.hf
+          hf.value = matchedHf
+        }
+        if (!data.existing) {
+          if (!displayName.value) displayName.value = data.display_name
+          if (!description.value) description.value = data.description
+          if (!family.value) family.value = data.family
+          if (!tags.value) tags.value = (data.tags ?? []).join(', ')
+        }
+        for (const [index, variant] of data.variants.entries()) {
+          const row = orderedRows.value[index]
+          if (!row) continue
+          row.hasAccelerators = variant.gpu_product === undefined || variant.gpu_product.length > 0
+          row.gpuOptions = [...new Set([
+            ...(data.gpu_products?.[variant.gpu_type] ?? []),
+            ...Object.values(data.gpu_products ?? {}).flat(),
+          ])]
+          if (!row.hasAccelerators) row.gpuProduct = []
+          else if (row.gpuProduct === null) row.gpuProduct = variant.gpu_product ?? []
         }
       } finally {
         applying = false
@@ -302,7 +350,8 @@ export function useCatalogExport(props: CatalogExportProps, options: {
   /** Only an up-to-date, explicitly confirmed draft may reach GitHub preview. */
   async function prepare() {
     if (!alive || !open.value || loading.value || !ready.value) return null
-    const loaded = props.trackSlug ? await generateReport(reportFailed.value) : await load()
+    const loaded = props.trackSlug && !baselineOnly.value
+      ? await generateReport(reportFailed.value) : await load()
     if (!loaded || !alive || !open.value || !preview.value) return null
     if (isNew.value && !hf.value.trim()) {
       error.value = text('请确认新模型的 Hugging Face ID。', 'Confirm the new model’s Hugging Face ID.')
@@ -316,7 +365,7 @@ export function useCatalogExport(props: CatalogExportProps, options: {
   }
 
   function selectComparison() {
-    reports.select(props.trackSlug && baselineRun.value && optimizedRun.value ? {
+    reports.select(!baselineOnly.value && props.trackSlug && baselineRun.value && optimizedRun.value ? {
       trackSlug: props.trackSlug,
       baselineRunId: baselineRun.value,
       optimizedRunId: optimizedRun.value,
@@ -333,6 +382,34 @@ export function useCatalogExport(props: CatalogExportProps, options: {
   watch(() => JSON.stringify(body()), () => {
     if (!applying) invalidate()
   }, { flush: 'sync' })
+
+  watch([name, hf], ([nextName, nextHf], [previousName]) => {
+    if (applying) return
+    catalogStatus.value = ''
+    existingModel.value = false
+    if (nextName !== previousName && matchedHf && nextHf === matchedHf) hf.value = ''
+    matchedHf = ''
+  }, { flush: 'sync' })
+
+  let previousSelections: { run_id: number; picked: boolean; role: string }[] = []
+  watch(baselineOnly, enabled => {
+    applying = true
+    if (enabled && !props.trackSlug) {
+      previousSelections = rows.value.map(({ run_id, picked, role }) => ({ run_id, picked, role }))
+      baselineRun.value = rows.value.find(r => r.picked && r.role === 'baseline')?.run_id ?? null
+    }
+    defaultVariant.value = ''
+    if (enabled || props.trackSlug) selectAvailablePair()
+    else {
+      for (const row of rows.value) {
+        const previous = previousSelections.find(r => r.run_id === row.run_id)
+        row.picked = previous?.picked ?? false
+        row.role = previous?.role ?? ''
+      }
+    }
+    applying = false
+    changePair()
+  }, { flush: 'post' })
 
   let initialized = false
   watch(
@@ -353,11 +430,13 @@ export function useCatalogExport(props: CatalogExportProps, options: {
         role: initial.get(c.run_id) ?? '',
         id: '',
         imageTag: '',
+        gpuProduct: null,
+        hasAccelerators: false,
+        gpuOptions: [],
       }))
       for (const field of [name, hf, displayName, description, family, tags, license, homepage]) {
         field.value = ''
       }
-      gpuProduct.value = ''
       reportId.value = null
       reportStatus.value = ''
       reportFailed.value = false
@@ -378,12 +457,13 @@ export function useCatalogExport(props: CatalogExportProps, options: {
     { immediate: true, flush: 'sync' },
   )
   return {
-    baselineRun, optimizedRun, reportStatus, reportFailed, rows, name,
+    baselineOnly, baselineRun, optimizedRun, reportStatus, reportFailed, rows, name,
     hf, displayName, description, family, tags, license, homepage,
-    defaultVariant, includeEnv, includeVolumes, startupMinutes, gpuProduct, reportId, advanced,
+    defaultVariant, includeEnv, includeVolumes, startupMinutes, gpuFields, reportId, advanced,
     envCategories, rememberCalls, loading, error, preview,
     picked, ready, baselineCandidates, optimizedCandidates, changePair, isNew, onTick, body,
     generateReport, load, refreshCandidates, variantIds, inputs, questions, kept, summary,
     decide, useSuggestion, prepare, hfSuggestion, catalogStatus,
+    warningAdvice: (warning: string) => exportWarningAdvice(warning, text),
   }
 }

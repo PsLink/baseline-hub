@@ -4,6 +4,8 @@ from pydantic import BaseModel, Field
 
 
 class CatalogExportRequest(BaseModel):
+    # Hub-only mode; AutoTune receives one baseline and no report instead.
+    baseline_only: bool = Field(default=False, strict=True)
     # The catalog's name for the model. A model the catalog already has keeps
     # its own; for a new one, empty = derived from the served model name.
     name: str = ""

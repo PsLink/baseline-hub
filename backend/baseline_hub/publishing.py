@@ -17,6 +17,8 @@ from baseline_hub.catalog_lookup import CatalogLookup, catalog_cache
 from baseline_hub.config import Settings
 from baseline_hub.models import CatalogPublication
 from baseline_hub.models import GithubCredential as GithubPublishingCredential
+from baseline_hub.publication_reports import require_hashed_reports
+from baseline_hub.publication_yaml import require_filtered_variants
 from baseline_hub.publishing_errors import PublishingError
 
 TARGET = "PsLink/model-catalog"
@@ -172,6 +174,8 @@ def execute(session, job, github):
     repository_name = target.split("/")[1]
     branch = job.branch
     if not job.fork:
+        require_filtered_variants(job.files)
+        require_hashed_reports(job.files)
         fork = github.get(f"/repos/{profile['login']}/{repository_name}", missing=True)
         if fork is None:
             job.status = "forking"
@@ -200,6 +204,8 @@ def execute(session, job, github):
     if prs:
         pr = prs[0]
     else:
+        require_filtered_variants(job.files)
+        require_hashed_reports(job.files)
         ref = github.get(f"{root}/git/ref/heads/{branch}", missing=True)
         if ref and job.commit_sha and ref["object"]["sha"] != job.commit_sha:
             raise PublishingError(

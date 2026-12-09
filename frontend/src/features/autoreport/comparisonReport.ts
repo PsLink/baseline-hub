@@ -22,6 +22,7 @@ export function createComparisonReportFlow(
   const state = reactive({ reportId: null as number | null, status: '', failed: false })
   const jobs = new Map<string, Job>()
   const starts = new Map<string, Promise<Job>>()
+  const refreshing = new Set<string>()
   let pair: ComparisonPair | null = null
   let revision = 0
   let active: { revision: number; promise: Promise<number | null> } | null = null
@@ -39,11 +40,19 @@ export function createComparisonReportFlow(
     state.failed = false
   }
 
-  async function run(selected: ComparisonPair, current: number, retry: boolean) {
+  async function run(selected: ComparisonPair, current: number, retry: boolean, refresh: boolean) {
     const fresh = () => current === revision
     const { baselineRunId: baseline, optimizedRunId: opt } = selected
     const key = `${selected.trackSlug}:${baseline}:${opt}`
     let job = jobs.get(key)
+    if (refresh) {
+      // The runs-only lookup can also return other translations of the stale report.
+      refreshing.add(key)
+      if (job?.status === 'done') {
+        jobs.delete(key)
+        job = undefined
+      }
+    }
     state.failed = false
     state.status = text('正在检查已有报告…', 'Checking existing reports…')
     try {
@@ -53,7 +62,7 @@ export function createComparisonReportFlow(
         if (!fresh()) return null
         jobs.set(key, job)
       }
-      if (!job || job.status === 'failed') {
+      if ((!job || job.status === 'failed') && !refreshing.has(key)) {
         const reports = (await api.get<AgentReport[]>('/agent/v1/reports')).data
         if (!fresh()) return null
         const matches = reports.filter(report => report.baseline_run_id === baseline
@@ -64,6 +73,8 @@ export function createComparisonReportFlow(
           state.status = text('已复用对应报告，发布时将附带 HTML。', 'Existing report reused; HTML will be included in the publication.')
           return existing.id
         }
+      }
+      if (!job || job.status === 'failed') {
         const pending = (await api.get<Job[]>('/autoreport/jobs')).data
         if (!fresh()) return null
         job = pending.find(candidate => candidate.baseline_run_id === baseline
@@ -102,6 +113,7 @@ export function createComparisonReportFlow(
         if (job.status === 'done') {
           const id = job.report_ids.zh ?? Object.values(job.report_ids)[0]
           if (!id) throw new Error(text('报告任务完成但未返回报告', 'Completed job has no report'))
+          refreshing.delete(key)
           state.reportId = id
           state.status = text('报告已生成，发布时将附带 HTML。', 'Report ready; HTML will be included in the publication.')
           return id
@@ -119,12 +131,13 @@ export function createComparisonReportFlow(
     }
   }
 
-  function ensure({ retry = false } = {}): Promise<number | null> {
+  function ensure({ retry = false, refresh = false } = {}): Promise<number | null> {
     if (!pair) return Promise.resolve(null)
     if (active?.revision === revision) return active.promise
-    if (state.reportId && !retry) return Promise.resolve(state.reportId)
+    if (state.reportId && !retry && !refresh) return Promise.resolve(state.reportId)
+    if (refresh) state.reportId = null
     const current = revision
-    const promise = run(pair, current, retry).finally(() => {
+    const promise = run(pair, current, retry, refresh).finally(() => {
       if (active?.revision === current) active = null
     })
     active = { revision: current, promise }

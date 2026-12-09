@@ -5,6 +5,7 @@ reverse proxy: admin endpoints, URLs and unsupported methods never reach upstrea
 """
 
 import re
+import xml.etree.ElementTree as ET
 from typing import Any
 
 from fastapi import APIRouter, Body, Depends, HTTPException, Request, Response
@@ -12,6 +13,7 @@ from fastapi.responses import JSONResponse
 
 from baseline_hub.auth import identity
 from baseline_hub.catalog_exports import archive_export, check_sources, preview_export
+from baseline_hub.report_svg import static_chart_svg
 from baseline_hub.sessions import current_session, db_session
 from baseline_hub.submission_commands import (
     create_submission,
@@ -106,15 +108,19 @@ def forward(
             # Reports accept user supplied assets upstream. Never place executable
             # HTML/SVG on the Hub origin, including through renderer blob URLs.
             mime = response.headers.get("content-type", "").split(";", 1)[0].strip().lower()
-            content = response.content
             signatures = {
                 "image/png": content.startswith(b"\x89PNG\r\n\x1a\n"),
                 "image/jpeg": content.startswith(b"\xff\xd8\xff"),
                 "image/gif": content.startswith((b"GIF87a", b"GIF89a")),
                 "image/webp": content.startswith(b"RIFF") and content[8:12] == b"WEBP",
             }
-            if not signatures.get(mime, False):
-                raise HTTPException(415, "报告附件仅支持 PNG、JPEG、GIF、WebP 图片")
+            if mime == "image/svg+xml":
+                try:
+                    content = static_chart_svg(content)
+                except (ValueError, ET.ParseError) as exc:
+                    raise HTTPException(415, "报告 SVG 附件仅支持静态图形和文本") from exc
+            elif not signatures.get(mime, False):
+                raise HTTPException(415, "报告附件仅支持 PNG、JPEG、GIF、WebP 和静态 SVG 图片")
             headers["content-type"] = mime
             headers["content-disposition"] = "inline"
             headers["Content-Security-Policy"] = "sandbox; default-src 'none'"

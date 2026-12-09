@@ -57,7 +57,7 @@ export function summaryTable(doc: Comparison, lang: Lang, labels: Map<number, st
   const runs = runsOf(doc)
   const mixed = !sameCards(doc)
   const rows: string[][] = []
-  for (const base of doc.baseline.results.scenarios) {
+  for (const base of doc.baseline.results.scenarios.filter((s) => s.kind !== 'bfcl')) {
     for (const r of runs) {
       const best = scenarioOf(r, base.key)?.best_level ?? {}
       const name = esc(scenarioName(base, lang, names))
@@ -77,10 +77,11 @@ export function summaryTable(doc: Comparison, lang: Lang, labels: Map<number, st
       ])
     }
   }
-  return table([
+  const normal = rows.length ? table([
     tr(lang, 'scenario'), tr(lang, 'config'), ...(mixed ? [tr(lang, 'gpusCol')] : []),
     tr(lang, 'bestConcurrency'), tr(lang, 'totalServing'),
-  ], rows, 2) + note(tr(lang, 'capacityNote'))
+  ], rows, 2) + note(tr(lang, 'capacityNote')) : ''
+  return normal + bfclTable(doc, lang, labels, names)
 }
 
 /** A quality score read as a percentage when it is a 0–1 accuracy, which is
@@ -177,6 +178,13 @@ export function scenariosTable(doc: Comparison, lang: Lang, names: ScenarioLabel
   const rows: string[][] = doc.baseline.results.scenarios.map((s) => {
     const params = modules.get(s.key)?.params ?? {}
     const given = names[s.key]?.description
+    if (s.kind === 'bfcl') return [
+      `<b>${esc(scenarioName(s, lang, names))}</b>`,
+      esc(tr(lang, 'bfclWorkload', {
+        task: String(params.task_set ?? 'BFCL V4'), n: String(params.cases_per_category ?? '?'),
+      })),
+      esc(given ?? tr(lang, 'bfclNote')),
+    ]
     if (s.kind === 'replay') {
       const c = String(params.concurrency ?? s.best_level?.concurrency ?? '?')
       return [
@@ -263,5 +271,50 @@ export function setupTable(doc: Comparison, lang: Lang, labels: Map<number, stri
       tps: slo.min_request_output_tps ?? 0,
     }))])
   }
-  return table([tr(lang, 'item'), tr(lang, 'value')], rows, 2)
+  return table([tr(lang, 'item'), tr(lang, 'value')], rows, 2, 'ar-table-setup')
+}
+
+/** BFCL telemetry is kept separate from accuracy percentages. */
+export function bfclTable(doc: Comparison, lang: Lang, labels: Map<number, string>,
+  names: ScenarioLabels = {}): string {
+  const rows: string[][] = []
+  for (const s of doc.baseline.results.scenarios.filter((s) => s.kind === 'bfcl')) {
+    for (const r of runsOf(doc)) {
+      const sc = scenarioOf(r, s.key)
+      const levels = sc?.levels.length ? sc.levels.map((lv) => ({
+        metrics: lv.metrics, concurrency: lv.concurrency, error: lv.error,
+      })) : [{ metrics: sc?.metrics ?? {}, concurrency: sc?.summary.case_concurrency, error: '' }]
+      const complete = sc?.summary.sweep_complete
+      const scanStatus = sc?.summary.sweep_canceled ? tr(lang, 'bfclCanceled')
+        : complete === false || complete === 0 ? tr(lang, 'bfclPartial', {
+          completed: String(sc?.summary.sweep_points_completed ?? '?'),
+          planned: String(sc?.summary.sweep_points_planned ?? '?'),
+        }) : complete === true || complete === 1 ? tr(lang, 'bfclComplete') : '—'
+      for (const level of levels) {
+        const m = level.metrics
+        rows.push([
+          esc(scenarioName(s, lang, names)), esc(labels.get(r.run_id) ?? r.label),
+          esc(score(m.accuracy as number | undefined, true)), esc(num(m.passed_cases_per_hour)),
+          esc(num(m.ttft_p90_ms)), esc(num(level.concurrency)), esc(num(m.total_tpm)),
+          esc(score(m.ttft_coverage as number | undefined, true)),
+          esc(score(m.input_usage_coverage as number | undefined, true)),
+          esc(score(m.output_usage_coverage as number | undefined, true)),
+          esc(score(m.cache_usage_coverage as number | undefined, true)),
+          (sc ? esc(tr(lang, m.valid === 0 || m.valid === false ? 'bfclFailed'
+            : m.eligible === 0 || m.eligible === false ? 'bfclIneligible'
+            : sc.levels.length && level.concurrency === sc.summary.case_concurrency
+              ? 'bfclBest' : 'bfclMeasured')) : '—')
+            + esc(level.error ? `: ${level.error}` : ''),
+          esc(scanStatus) + esc(sc?.summary.sweep_stop_reason
+            ? `: ${sc.summary.sweep_stop_reason}` : ''),
+        ])
+      }
+    }
+  }
+  if (!rows.length) return ''
+  return table([tr(lang, 'scenario'), tr(lang, 'config'), tr(lang, 'bfclAccuracy'),
+    tr(lang, 'bfclPassed'), 'TTFT p90 (ms)', tr(lang, 'bfclConcurrency'),
+    'TPM', 'TTFT coverage', 'Input usage coverage', 'Output usage coverage', 'Cache usage coverage',
+    tr(lang, 'bfclStatus'), tr(lang, 'bfclScanStatus')], rows, 2)
+    + note(tr(lang, 'bfclNote'))
 }

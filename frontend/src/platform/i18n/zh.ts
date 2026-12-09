@@ -397,7 +397,7 @@ const zh: typeof en = {
     startup: '启动时间预算（分钟）',
     checking: '检查中…',
     result: '导出',
-    fixFirst: '请补全发布信息',
+    fixFirst: '发布校验未通过',
     status: {
       new: '新增，{version}',
       updated: '更新到 {version}',

@@ -17,6 +17,9 @@ import { useRoute, useRouter } from 'vue-router'
 import { api, useAuthStore, ownsSubmission } from '@/plugins/api'
 import { type BaselineMeasurement, type BaselineSubmission, type BaselineTrack, type FlagSpec } from '../types'
 import { BackLink } from '@/plugins/api'
+import BfclResults from '../components/BfclResults.vue'
+import { bfclLevels, bfclTtftStatistic } from '../utils/bfcl'
+import SavedRecipe from '../components/SavedRecipe.vue'
 import BaselineSubmitDialog from '../components/BaselineSubmitDialog.vue'
 import { CampaignRuns } from '@/plugins/api'
 import { FlagChips } from '@/plugins/api'
@@ -103,7 +106,8 @@ function fmtMetric(value: number | string | null | undefined): string {
 /** What this measurement ranks by: the objective when it scored, else the
  *  benchmark's own overall score. */
 function heroValue(m: BaselineMeasurement): number | null {
-  return m.objective_value ?? m.score
+  return m.target_metric?.split('.')[0].split('#')[0] === 'bfcl_v4'
+    ? m.objective_value : m.objective_value ?? m.score
 }
 
 /** Redlines are the BENCHMARK's, not ours: LLMBench defines them per module
@@ -255,7 +259,7 @@ function sweepOf(m: BaselineMeasurement): Sweep {
   const levels = new Map<string, number[]>()
   for (const key of Object.keys(m.metrics)) {
     const hit = LEVEL_KEY.exec(key)
-    if (!hit) continue
+    if (!hit || hit[1].split('#')[0] === 'bfcl_v4') continue
     if (!levels.has(hit[1])) levels.set(hit[1], [])
     levels.get(hit[1])!.push(Number(hit[2]))
   }
@@ -606,6 +610,17 @@ onMounted(async () => {
         </div>
       </div>
 
+      <template v-for="report in reports(m).filter(r => (r.module_name || r.module).split('#')[0] === 'bfcl_v4')" :key="report.module">
+        <BfclResults :levels="bfclLevels(m.metrics, report.module)"
+          :ttft-statistic="bfclTtftStatistic(report.bounds ?? [])"
+          :concurrency="num(m.metrics, `${report.module}.reported_concurrency`) ?? num(m.metrics, `${report.module}.case_concurrency`)"
+          :complete="num(m.metrics, `${report.module}.sweep_complete`) == null ? null : num(m.metrics, `${report.module}.sweep_complete`) === 1"
+          :canceled="num(m.metrics, `${report.module}.sweep_canceled`) === 1"
+          :completed="num(m.metrics, `${report.module}.sweep_points_completed`)"
+          :planned="num(m.metrics, `${report.module}.sweep_points_planned`)"
+          :stop-reason="String(m.metrics[`${report.module}.sweep_stop_reason`] ?? '')" />
+      </template>
+
       <!-- The sweep as an ops table: scenario × concurrency. The reported
            level is the one the benchmark scored; a probe is an auto-search
            step, shorter than the confirmation run and read accordingly. -->
@@ -743,6 +758,7 @@ onMounted(async () => {
           </div>
         </el-collapse-item>
         <el-collapse-item :title="t('baselineHub.detail.repro')" name="repro">
+          <SavedRecipe :recipe="m.recipe" :source="m.recipe_source" :filename="`measurement-${m.id}`" />
           <pre class="mono args">{{ m.launch_command || t('baselineHub.detail.notRecorded') }}</pre>
           <pre class="mono args">{{ JSON.stringify(m.env_snapshot, null, 2) }}</pre>
         </el-collapse-item>
@@ -772,6 +788,7 @@ onMounted(async () => {
           <span class="mono">#{{ sub.campaign_id }}</span>
           <span v-if="sub.campaign_status" class="muted"> · {{ statusLabel(sub.campaign_status, locale) }}</span></div>
       </div>
+      <SavedRecipe :recipe="sub.recipe" :source="sub.recipe_source" :filename="`submission-${sub.id}`" />
       <FlagChips class="args-block" :args="sub.engine_args"
         :known="knownNames" />
       <details class="raw">

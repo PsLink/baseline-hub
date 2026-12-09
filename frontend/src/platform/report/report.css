@@ -76,6 +76,17 @@
   border-radius: 0 6px 6px 0;
 }
 .ar .ar-table-wrap { overflow-x: auto; margin: 1em 0; border: 1px solid var(--ar-border); border-radius: 10px; }
+.ar .ar-scan-details { margin: 1.2em 0; }
+.ar .ar-scan-details > summary { cursor: pointer; font-weight: 650; }
+.ar .ar-scan-details table { white-space: nowrap; }
+.ar table.ar-table-setup { table-layout: fixed; }
+.ar .ar-table-setup th:first-child { width: 6rem; box-sizing: border-box; }
+.ar:lang(zh) .ar-table-setup th:first-child { width: 4rem; }
+.ar .ar-table-setup td:first-child { white-space: nowrap; }
+.ar .ar-table-setup td:nth-child(2), .ar .ar-table-setup code {
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
 .ar table { border-collapse: collapse; width: 100%; font-size: 14px; }
 .ar th, .ar td { padding: 9px 14px; border-bottom: 1px solid var(--ar-border); text-align: left; vertical-align: top; }
 .ar thead th {
@@ -105,9 +116,6 @@
 .ar .ar-table-scenarios th:nth-child(1) { width: 24%; }
 .ar .ar-table-scenarios th:nth-child(2) { width: 20%; }
 .ar .ar-table-scenarios th:nth-child(3) { width: 56%; }
-
-/* markdown tables the agent wrote itself */
-.ar > table { border: 1px solid var(--ar-border); border-radius: 10px; display: block; overflow-x: auto; }
 
 /* captions: numbered by the renderer — under a figure, over a results table */
 .ar .ar-caption { margin: 0.4em 0 1.4em; font-size: 14px; line-height: 1.65; color: var(--ar-text); }

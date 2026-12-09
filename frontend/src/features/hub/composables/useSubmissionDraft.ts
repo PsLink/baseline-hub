@@ -1,6 +1,8 @@
 import { computed, onScopeDispose, ref, watch } from 'vue'
 import type { Ref, WritableComputedRef } from 'vue'
 import type { BaselineSubmission, BaselineTrack, FlagSpec } from '../types.ts'
+import { scanConcurrencies } from '../utils/bfcl.ts'
+import { hasRecipe, recipeIssue, savedRecipeYaml } from '../utils/recipe.ts'
 
 interface SubmissionDraftDependencies {
   open: Ref<boolean> | WritableComputedRef<boolean>
@@ -32,6 +34,8 @@ export function useSubmissionDraft(dependencies: SubmissionDraftDependencies) {
   const advanced = ref<string[]>([])
   /** Under Advanced: the parsed config as rows, or the same as three JSON dicts. */
   const asJson = ref(false)
+  const mode = ref<'command' | 'recipe'>('command')
+  const recipeLocked = computed(() => hasRecipe(resubmitOf.value?.recipe))
 
   const busy = ref(false)
   const uncertain = ref(false)
@@ -70,6 +74,10 @@ export function useSubmissionDraft(dependencies: SubmissionDraftDependencies) {
   } | null>(null)
 
   const emptyForm = () => ({
+    scanEnabled: false,
+    scanMin: 1,
+    scanMax: 8,
+    scanPoints: 5,
     name: '',
     is_baseline: false,
     served_model_name: '',
@@ -91,11 +99,18 @@ export function useSubmissionDraft(dependencies: SubmissionDraftDependencies) {
     remember_contributor: false,
     notes: '',
     command: '',
+    recipe_text: '',
+    recipe_source: '',
+    recipe_image: '',
     argsText: '{}',
     envText: '{}',
     volumesText: '{}',
   })
   const form = ref(emptyForm())
+  const scanSupported = ref(false)
+  const canScan = computed(() => scanSupported.value)
+  const scanPoints = computed(() => scanConcurrencies(
+    form.value.scanMin, form.value.scanMax, form.value.scanPoints))
 
   type ArgRow = { key: string; mode: 'text' | 'bool'; value: string; on: boolean }
   type KV = { key: string; value: string }
@@ -108,7 +123,7 @@ export function useSubmissionDraft(dependencies: SubmissionDraftDependencies) {
   let draftContext = ''
   const initialized = ref(false)
   let resumeCommand = false
-  const fingerprint = () => JSON.stringify([form.value, argRows.value, envRows.value, volRows.value])
+  const fingerprint = () => JSON.stringify([mode.value, form.value, argRows.value, envRows.value, volRows.value])
   const dirty = computed(() => initialized.value && fingerprint() !== baseline.value)
   const contextKey = () => JSON.stringify([track.value?.id, track.value?.benchmark_config_hash,
     resubmitOf.value?.id, resubmitOf.value?.version])
@@ -255,15 +270,15 @@ export function useSubmissionDraft(dependencies: SubmissionDraftDependencies) {
   }
 
   function syncTextsFromRows() {
-    if (focusedPane.value !== 'args') {
+    if (focusedPane.value !== 'args' && !jsonBad.value.args) {
       form.value.argsText = JSON.stringify(rowsToArgs(), null, 2)
       jsonBad.value.args = false
     }
-    if (focusedPane.value !== 'env') {
+    if (focusedPane.value !== 'env' && !jsonBad.value.env) {
       form.value.envText = JSON.stringify(rowsToDict(envRows.value), null, 2)
       jsonBad.value.env = false
     }
-    if (focusedPane.value !== 'vols') {
+    if (focusedPane.value !== 'vols' && !jsonBad.value.vols) {
       form.value.volumesText = JSON.stringify(rowsToVols(), null, 2)
       jsonBad.value.vols = false
     }
@@ -299,50 +314,34 @@ export function useSubmissionDraft(dependencies: SubmissionDraftDependencies) {
     timers[name] = setTimeout(fn, ms)
   }
 
-  function onArgsText() {
-    invalidateCommandParse()
-    debounced('args', 350, () => {
-      try {
-        const parsed = parseDict(form.value.argsText)
-        if (!parsed) throw new Error()
-        argRows.value = argsToRows(parsed)
-        jsonBad.value.args = false
-        syncCommandFromState()
-      } catch {
-        jsonBad.value.args = true
-      }
-    })
+  const pendingJson = new Set<'args' | 'env' | 'vols'>()
+  function flushJsonPane(pane: 'args' | 'env' | 'vols') {
+    pendingJson.delete(pane)
+    try {
+      const text = pane === 'args' ? form.value.argsText
+        : pane === 'env' ? form.value.envText : form.value.volumesText
+      const parsed = parseDict(text)
+      if (!parsed) throw new Error()
+      if (pane === 'args') argRows.value = argsToRows(parsed)
+      else if (pane === 'env') envRows.value = dictToRows(parsed)
+      else volRows.value = volsToRows(parsed)
+      jsonBad.value[pane] = false
+      syncCommandFromState()
+    } catch {
+      jsonBad.value[pane] = true
+    }
   }
-  function onEnvText() {
+  function onJsonText(pane: 'args' | 'env' | 'vols') {
     invalidateCommandParse()
-    debounced('env', 350, () => {
-      try {
-        const parsed = parseDict(form.value.envText)
-        if (!parsed) throw new Error()
-        envRows.value = dictToRows(parsed)
-        jsonBad.value.env = false
-        syncCommandFromState()
-      } catch {
-        jsonBad.value.env = true
-      }
-    })
+    pendingJson.add(pane)
+    debounced(pane, 350, () => flushJsonPane(pane))
   }
-  function onVolumesText() {
-    invalidateCommandParse()
-    debounced('vols', 350, () => {
-      try {
-        const parsed = parseDict(form.value.volumesText)
-        if (!parsed) throw new Error()
-        volRows.value = volsToRows(parsed)
-        jsonBad.value.vols = false
-        syncCommandFromState()
-      } catch {
-        jsonBad.value.vols = true
-      }
-    })
-  }
+  function onArgsText() { onJsonText('args') }
+  function onEnvText() { onJsonText('env') }
+  function onVolumesText() { onJsonText('vols') }
 
   function onCommandInput() {
+    if (mode.value !== 'command') return
     commandDirty = true
     parseSeq++
     debounced('command', 600, parseCommand)
@@ -352,6 +351,7 @@ export function useSubmissionDraft(dependencies: SubmissionDraftDependencies) {
    *  answers with the track's fixed values already in place and a report of
    *  what it replaced; the image is taken only when it is a verified one. */
   async function parseCommand(): Promise<boolean> {
+    if (mode.value !== 'command') return false
     const command = form.value.command.trim()
     if (!command) return false
     parsing.value = true
@@ -361,7 +361,7 @@ export function useSubmissionDraft(dependencies: SubmissionDraftDependencies) {
         command,
         track: track.value?.slug ?? '',
       })
-      if (seq !== parseSeq || !open.value) return false
+      if (seq !== parseSeq || !open.value || mode.value !== 'command') return false
       if (data.engine) form.value.engine = data.engine
       if (data.cards > 0) form.value.gpu_count = data.cards
       const pastedImage = String(data.image ?? '').trim()
@@ -383,11 +383,16 @@ export function useSubmissionDraft(dependencies: SubmissionDraftDependencies) {
         warnings: data.warnings ?? [],
         normalized: data.normalized ?? [],
       }
+      // An accepted complete command replaces the previous editable config,
+      // including invalid JSON and any older JSON debounce.
+      for (const pane of pendingJson) clearTimeout(timers[pane])
+      pendingJson.clear()
+      jsonBad.value = { args: false, env: false, vols: false }
       syncTextsFromRows()
       commandDirty = false
       return true
     } catch (error: any) {
-      if (seq !== parseSeq || !open.value) return false
+      if (seq !== parseSeq || !open.value || mode.value !== 'command') return false
       const message = errorText(error, t('baselineHub.submit.parseFailed'))
       revealValidation('command', message)
       notify.error(message)
@@ -398,6 +403,7 @@ export function useSubmissionDraft(dependencies: SubmissionDraftDependencies) {
   }
 
   function onCommandBlur() {
+    if (mode.value !== 'command') return
     commandFocused.value = false
     clearTimeout(timers.command)
     const command = form.value.command.trim()
@@ -428,6 +434,13 @@ export function useSubmissionDraft(dependencies: SubmissionDraftDependencies) {
 
   function refreshIdentity(epoch: number) {
     if (track.value) {
+      const slug = track.value.slug
+      api.get(`/baseline-hub/tracks/${encodeURIComponent(slug)}/benchmark`)
+        .then(({ data }) => {
+          if (!isCurrent(epoch)) return
+          scanSupported.value = data.modules?.length === 1 && data.modules[0].module_name === 'bfcl_v4'
+        })
+        .catch(() => { /* Keep an existing frozen scan editable if live lookup fails. */ })
       api.get('/auth/me')
         .then(({ data }) => {
           if (!isCurrent(epoch)) return
@@ -440,6 +453,8 @@ export function useSubmissionDraft(dependencies: SubmissionDraftDependencies) {
 
   /** Seed a new context; reopening the same dialog retains its in-memory draft. */
   function prime() {
+    pendingJson.clear()
+    pausedCommandDirty = false
     commandDirty = false
     uncertain.value = false
     argRows.value = []
@@ -450,7 +465,10 @@ export function useSubmissionDraft(dependencies: SubmissionDraftDependencies) {
     focusedPane.value = ''
     const epoch = generation
     const t = track.value
+    mode.value = 'command'
     form.value = emptyForm()
+    scanSupported.value = !!resubmitOf.value?.track_id
+      && !!resubmitOf.value?.bfcl_sweep?.resolved_concurrencies?.length
     // Only to word the token field ("saved — leave blank" vs "enter one"); the
     // token itself is never sent back to us, so there is nothing to prefill.
     hasSavedToken.value = false
@@ -493,6 +511,16 @@ export function useSubmissionDraft(dependencies: SubmissionDraftDependencies) {
    *  the track's fixed fields stay the track's. */
   function fill(s: BaselineSubmission) {
     const f = form.value
+    pendingJson.clear()
+    pausedCommandDirty = false
+    mode.value = hasRecipe(s.recipe) ? 'recipe' : 'command'
+    f.scanEnabled = !!s.bfcl_sweep?.resolved_concurrencies?.length
+    f.scanMin = s.bfcl_sweep?.min ?? 1
+    f.scanMax = s.bfcl_sweep?.max ?? 8
+    f.scanPoints = s.bfcl_sweep?.points ?? 5
+    f.recipe_text = savedRecipeYaml(s.recipe)
+    f.recipe_source = s.recipe_source ?? ''
+    f.recipe_image = ''
     if (track.value) {
       if (track.value.images.some((i) => i.image === s.image)) f.image = s.image
     } else {
@@ -573,6 +601,21 @@ export function useSubmissionDraft(dependencies: SubmissionDraftDependencies) {
     // current input before reading rows; never submit the previous config.
     Object.values(timers).forEach(clearTimeout)
     try {
+      if (mode.value === 'recipe') {
+        const issue = recipeIssue(form.value.recipe_text)
+        if (issue) {
+          const message = t(`baselineHub.recipe.${issue.key}`, { line: issue.line ?? 1, column: issue.column ?? 1 })
+          revealValidation('recipe_text', message)
+          notify.error(message)
+          return
+        }
+        await submitPrepared()
+        return
+      }
+      if (recipeLocked.value) {
+        revealValidation('recipe_text', t('baselineHub.recipe.locked'))
+        return
+      }
       if (commandDirty && !(await parseCommand())) return
       if (!isCurrent(epoch)) return
       // Text remains authoritative across JSON → Rows switches too: a pending
@@ -604,12 +647,18 @@ export function useSubmissionDraft(dependencies: SubmissionDraftDependencies) {
 
   async function submitPrepared() {
     const epoch = generation
-    if (jsonBad.value.args || jsonBad.value.env || jsonBad.value.vols) {
+    if (mode.value === 'command' && (jsonBad.value.args || jsonBad.value.env || jsonBad.value.vols)) {
       notify.error(t('baselineHub.submit.jsonValidation'))
       return
     }
     const f = form.value
-    if (nodesBad.value) {
+    if (canScan.value && f.scanEnabled && !scanPoints.value.length) {
+      const message = t('baselineHub.bfcl.scanInvalid')
+      revealValidation('bfcl', message)
+      notify.error(message)
+      return
+    }
+    if (mode.value === 'command' && nodesBad.value) {
       revealValidation('nodes', t('baselineHub.submit.nodesBad'))
       notify.error(t('baselineHub.submit.nodesBad'))
       return
@@ -620,11 +669,19 @@ export function useSubmissionDraft(dependencies: SubmissionDraftDependencies) {
       return
     }
     const config = {
-      engine_args: rowsToArgs(),
-      extra_env: rowsToDict(envRows.value),
-      extra_volumes: rowsToVols(),
-      service_port: f.service_port,
-      machine_count: supportsNodes.value ? nodeCount.value : 1,
+      ...(canScan.value ? { bfcl_sweep: f.scanEnabled ? {
+        mode: 'linear', min: f.scanMin, max: f.scanMax, points: f.scanPoints,
+      } : null } : {}),
+      ...(mode.value === 'command' ? {
+        engine_args: rowsToArgs(),
+        extra_env: rowsToDict(envRows.value),
+        extra_volumes: rowsToVols(),
+        service_port: f.service_port,
+        machine_count: supportsNodes.value ? nodeCount.value : 1,
+      } : {
+        recipe_text: f.recipe_text,
+        ...(!resubmitOf.value ? { recipe_source: f.recipe_source.trim() } : {}),
+      }),
       share_machine: f.share_machine,
       notes: f.notes,
       // The published name applies with or without a contest — LLMBench lists
@@ -645,14 +702,17 @@ export function useSubmissionDraft(dependencies: SubmissionDraftDependencies) {
           }
         : {}),
     }
+    const image = mode.value === 'recipe'
+      ? (f.recipe_image.trim() ? { image: f.recipe_image.trim() } : {})
+      : { image: f.image.trim() }
     busy.value = true
+    let data: { id: number }
     try {
-      let data: { id: number }
       if (resubmitOf.value) {
         // Inside a track only the config may change; the fixed fields are not
         // even sent, so the server never has to refuse them.
         const body = track.value
-          ? { name: f.name.trim(), image: f.image.trim(), ...config }
+          ? { name: f.name.trim(), ...image, ...config }
           : {
               name: f.name.trim(),
               model_path: f.model_path.trim(),
@@ -670,7 +730,7 @@ export function useSubmissionDraft(dependencies: SubmissionDraftDependencies) {
         data = (
           await api.post(`/baseline-hub/tracks/${track.value.slug}/submissions`, {
             name: f.name.trim(),
-            image: f.image.trim(),
+            ...image,
             ...config,
           })
         ).data
@@ -692,11 +752,6 @@ export function useSubmissionDraft(dependencies: SubmissionDraftDependencies) {
           })
         ).data
       }
-      if (!isCurrent(epoch)) return
-      busy.value = false
-      initialized.value = false
-      open.value = false
-      onSubmitted(data.id)
     } catch (error: any) {
       if (!isCurrent(epoch)) return
       if (!error.response || error.response.status >= 500) {
@@ -706,7 +761,10 @@ export function useSubmissionDraft(dependencies: SubmissionDraftDependencies) {
       const message = errorText(error, t('baselineHub.submit.failed'))
       const detail = error.response?.data?.detail
       const fieldMap: Record<string, string> = {
-        name: 'name', image: 'image', model_path: 'model_path', engine_args: 'args',
+        bfcl_sweep: 'bfcl',
+        recipe_text: 'recipe_text', recipe_source: 'recipe_source', name: 'name',
+        image: mode.value === 'recipe' ? 'recipe_image' : 'image',
+        model_path: 'model_path', engine_args: 'args',
         extra_env: 'env', extra_volumes: 'vols', machine_count: 'nodes',
         gpu_count: 'gpu', service_port: 'placement', contributor: 'publishing',
         contest_api_token: 'publishing', benchmark_slug: 'measurement', target_metric: 'measurement', max_run_minutes: 'measurement',
@@ -715,11 +773,18 @@ export function useSubmissionDraft(dependencies: SubmissionDraftDependencies) {
         ? detail.flatMap((item: { loc?: unknown[] }) => (item.loc ?? []).map(String))
           .map((key: string) => fieldMap[key]).find(Boolean)
         : undefined
-      revealValidation(field || '', message)
+      revealValidation(field || (mode.value === 'recipe' ? 'recipe_text' : ''), message)
       notify.error(message)
+      return
     } finally {
       if (isCurrent(epoch)) busy.value = false
     }
+    // The POST has succeeded. Errors while closing or notifying the parent
+    // belong to UI handling, not the request's uncertain-outcome path.
+    if (!isCurrent(epoch)) return
+    initialized.value = false
+    open.value = false
+    onSubmitted(data.id)
   }
 
   function cancelSession() {
@@ -728,6 +793,21 @@ export function useSubmissionDraft(dependencies: SubmissionDraftDependencies) {
     Object.values(timers).forEach(clearTimeout)
     busy.value = false
   }
+
+  let pausedCommandDirty = false
+  watch(mode, (next, previous) => {
+    if (previous === 'command') {
+      pausedCommandDirty = commandDirty
+      for (const pane of [...pendingJson]) flushJsonPane(pane)
+    }
+    invalidateCommandParse()
+    Object.values(timers).forEach(clearTimeout)
+    commandFocused.value = false
+    focusedPane.value = ''
+    if (next === 'command') commandDirty = pausedCommandDirty
+    validationTarget.value = ''
+    validationMessage.value = ''
+  }, { flush: 'sync' })
 
   watch(open, (isOpen) => {
     if (!isOpen) resumeCommand = commandDirty
@@ -750,7 +830,7 @@ export function useSubmissionDraft(dependencies: SubmissionDraftDependencies) {
   })
 
   return {
-    dirty, discardDraft, contestBoard, hasSavedToken, publishedAs, advanced, asJson,
+    canScan, scanPoints, mode, recipeLocked, dirty, discardDraft, contestBoard, hasSavedToken, publishedAs, advanced, asJson,
     busy, uncertain, validationTarget, validationMessage, validationRevision, revealValidation, parsing, parseReport, trackReport, form,
     argRows, envRows, volRows, jsonBad, commandFocused, focusedPane,
     cardsFromRows, supportsNodes, nodeCount, perNodeCards, nodesBad, parsedArgs,

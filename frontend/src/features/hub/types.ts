@@ -1,3 +1,20 @@
+export interface BFCLSweepPlan {
+  mode: 'linear'
+  min: number
+  max: number
+  points: number
+}
+export interface BFCLSweepSnapshot extends BFCLSweepPlan {
+  resolved_concurrencies: number[]
+  sampling_version: number
+  benchmark_config_hash: string
+}
+export interface BFCLLevel {
+  concurrency: number
+  metrics: Record<string, number | string | boolean | null>
+  error: string
+}
+
 /** The Baseline Hub's API shapes. The platform's own types come from
  *  @/plugins/api; what other plugins may use is re-exported by public.ts. */
 /** One frozen config→performance record. Fully denormalized — it answers
@@ -12,6 +29,9 @@ export interface BaselineMeasurement {
   served_model_name: string
   engine: string
   image: string
+  recipe?: Record<string, unknown>
+  recipe_source?: string
+  bfcl_sweep?: BFCLSweepSnapshot | Record<string, never> | null
   engine_args: Record<string, unknown>
   precision: string
   gpu_type: string
@@ -40,7 +60,7 @@ export interface BaselineMeasurement {
     /** The run's locked params as LLMBench reported them — input_tokens,
      *  output_tokens, the concurrency grid… what tells two runs of one
      *  module apart. Absent on rows frozen before it was kept. */
-    params?: Record<string, string | number | boolean>
+    params?: Record<string, string | number | boolean | number[]>
     status: string
     passed: boolean | null
     score: number | null
@@ -74,6 +94,9 @@ export interface BaselineSubmission {
   model_path: string
   engine: string
   image: string
+  recipe?: Record<string, unknown>
+  recipe_source?: string
+  bfcl_sweep?: BFCLSweepSnapshot | Record<string, never> | null
   engine_args: Record<string, unknown>
   extra_env: Record<string, string>
   extra_volumes: Record<string, string>
@@ -286,10 +309,26 @@ export interface TrackQualityCell {
 /** One scenario (input + output length) of a measurement, as the board
  *  shows it: per-machine total TPM at 8 cards at the reported level. */
 export interface TrackScenario {
+  levels?: BFCLLevel[]
+  task_set?: string | null
+  total_tpm?: number | null
+  accuracy?: number | null
+  uptime?: number | null
+  case_concurrency?: number | null
+  passed_cases_per_hour?: number | null
+  sweep_complete?: boolean | null
+  sweep_canceled?: boolean | null
+  sweep_points_completed?: number | null
+  sweep_points_planned?: number | null
+  sweep_stop_reason?: string
+  ttft_coverage?: number | null
+  input_usage_coverage?: number | null
+  output_usage_coverage?: number | null
+  cache_usage_coverage?: number | null
   key: string
   /** A synthetic sweep, or a replay of recorded traffic at one concurrency
    *  (no token counts; its concurrency is the one it ran at). */
-  kind: 'sweep' | 'replay'
+  kind: 'sweep' | 'replay' | 'bfcl'
   label: string
   input_tokens: number | null
   output_tokens: number | null
@@ -332,6 +371,9 @@ export interface TrackBoardRow {
   /** The confirmed baseline the track's quality floors were taken from. */
   is_reference: boolean
   /** The whole config, carried on the row so the leader can be copied. */
+  recipe?: Record<string, unknown>
+  recipe_source?: string
+  bfcl_sweep?: BFCLSweepSnapshot | Record<string, never> | null
   engine_args: Record<string, unknown>
   extra_env: Record<string, string>
   extra_volumes: Record<string, string>

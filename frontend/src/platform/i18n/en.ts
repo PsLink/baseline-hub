@@ -403,7 +403,7 @@ export default {
     startup: 'Startup budget (min)',
     checking: 'Checking…',
     result: 'Export',
-    fixFirst: 'Complete publication information',
+    fixFirst: 'Publication validation failed',
     status: {
       new: 'new, {version}',
       updated: 'updates to {version}',

@@ -42,6 +42,7 @@ def publisher(platform, monkeypatch):
         "valid": True,
         "errors": [],
         "provenance": ["run 5"],
+        "variants": [{"id": "base", "version": "1.0.0", "gpu_type": "ASCEND-910B4-1"}],
         "metadata": {
             "apiVersion": "catalog.swiss/v2",
             "name": "demo",
@@ -102,7 +103,7 @@ def test_preview_submit_and_poll_are_immutable_and_idempotent(publisher):
     job = response.json()
     assert job["status"] == "preview" and job["files"][0]["diff"]
     assert job["repository"] == config.catalog_repository
-    assert state["export_body"]["use_catalog"] is False
+    assert state["export_body"]["use_catalog"] is True
     assert "github-token" not in response.text
     again = client.post(ROOT + "/publication-previews", json=BODY, headers=headers).json()
     assert again["id"] == job["id"]
@@ -125,6 +126,29 @@ def test_preview_submit_and_poll_are_immutable_and_idempotent(publisher):
     assert client.get(ROOT + "/publications").json()[0]["id"] == job["id"]
     sign_in(client, "bob")
     assert client.get(ROOT + f"/publications/{job['id']}").status_code == 404
+
+
+@pytest.mark.parametrize("legacy_file", ["variant", "report"])
+def test_submit_requires_fresh_preview_for_legacy_files(publisher, legacy_file):
+    client, factory, _, _, headers = publisher
+    job = client.post(ROOT + "/publication-previews", json=BODY, headers=headers).json()
+    with factory() as db:
+        row = db.get(CatalogPublication, job["id"])
+        if legacy_file == "variant":
+            row.files = [
+                file | {"text": file["text"] + "values: {hostNetwork: true}\n"}
+                if file["kind"] == "variant" else file for file in row.files
+            ]
+        else:
+            row.files = row.files + [
+                {"path": "models/demo/report.html", "text": "<html>old</html>", "kind": "report"},
+            ]
+        db.commit()
+    response = client.post(ROOT + f"/publications/{job['id']}/submit", headers=headers)
+    assert response.status_code == 409
+    assert "重新预览" in response.json()["detail"]
+    with factory() as db:
+        assert db.get(CatalogPublication, job["id"]).status == "preview"
 
 
 def test_preview_requires_publication_authorization_and_owned_source(publisher):
@@ -305,8 +329,25 @@ def test_background_worker_creates_pr_and_query_returns_link(publisher, monkeypa
 
     from baseline_hub import publishing
 
-    client, _, config, _, headers = publisher
+    client, _, config, state, headers = publisher
+    variant = state["export"]["files"][1]
+    expected = variant["text"] + "values:\n  replicas: 1  # Keep this comment.\n"
+    variant["text"] = expected + (
+        "  dnsPolicy: ClusterFirstWithHostNet\n"
+        "  hangWatcher:\n"
+        "    enabled: false\n"
+        "  hostNetwork: true\n"
+    )
+    ordinary = client.post("/api/platform/api/catalog-export/preview", json=BODY, headers=headers)
+    assert ordinary.status_code == 200, ordinary.text
+    assert ordinary.json()["files"][1] == variant
     reviewed = client.post(ROOT + "/publication-previews", json=BODY, headers=headers).json()
+    reviewed_variant = reviewed["files"][1]
+    assert reviewed_variant["text"] == expected
+    assert "+  replicas: 1  # Keep this comment.\n" in reviewed_variant["diff"]
+    assert all(key not in reviewed_variant["diff"] for key in (
+        "dnsPolicy", "hangWatcher", "hostNetwork",
+    ))
     url = ROOT + f"/publications/{reviewed['id']}"
     assert client.post(url + "/submit", headers=headers).status_code == 202
 
@@ -344,6 +385,9 @@ def test_background_worker_creates_pr_and_query_returns_link(publisher, monkeypa
     assert targets == ["PsLink/model-catalog"]
     assert done["status"] == "succeeded" and done["pr_url"].endswith("/pull/42")
     assert done["files"] == reviewed["files"]
+    tree = next(data["tree"] for method, path, data in remote.calls
+                if method == "POST" and path.endswith("/git/trees"))
+    assert next(file["content"] for file in tree if file["path"] == variant["path"]) == expected
     assert client.post(url + "/submit", headers=headers).json()["status"] == "succeeded"
     publishing.tick(client.app.state.factory)
     assert (
@@ -419,13 +463,15 @@ def test_track_report_html_is_frozen_in_publication(publisher):
     assert "track_slug" not in state["export_body"]
     assert response.json()["body"] == (
         "demo: http://testserver/baseline-hub/tracks/demo\n\n"
-        "Entry: baseline Run ID: 5\nEntry: optimized Run ID: 6\n\n"
+        "Entry: base Run ID: 5\nEntry: optimized Run ID: 6\n\n"
         "Details: [Report](http://testserver/reports/4)"
     )
     with factory() as db:
         row = db.get(CatalogPublication, response.json()["id"])
         assert any(f["text"] == "<html>report</html>" for f in row.files)
     html = next(f for f in response.json()["files"] if f["kind"] == "report")
+    assert html["path"].startswith("models/demo/demo-report-")
+    assert html["path"].endswith(".html")
     assert html["diff"] == "" and "text" not in html
     # Reject a browser attempt to replace the administrator's baseline.
     bad = body | {"variants": [
@@ -553,3 +599,117 @@ def test_submit_rechecks_a_freely_selected_baseline(publisher, new_reference, ex
     path = ROOT + f"/publications/{preview.json()['id']}"
     assert client.post(path + "/submit", headers=headers).status_code == expected
     assert client.get(path).json()["status"] == ("queued" if expected == 202 else "preview")
+
+
+@pytest.mark.parametrize("public", [False, True])
+def test_baseline_only_track_publication_and_submit_need_no_report(publisher, public):
+    import yaml
+
+    client, factory, _, state, headers = publisher
+    body = track_export(publisher, html=False) | {
+        "baseline_only": True, "report_id": None, "variants": BODY["variants"],
+    }
+    state["export"]["variants"] = [{"id": "base", "version": "1.0.0"}]
+    state["owner"] = 2 if public else 1
+    original = client.app.state.platform_transport
+
+    def remote(request):
+        assert "/reports/" not in request.url.path and "/autoreport/" not in request.url.path
+        if request.url.path.endswith("/catalog-export/preview"):
+            sent = json.loads(request.content)
+            assert "baseline_only" not in sent and "track_slug" not in sent
+            assert sent["report_id"] is None and len(sent["variants"]) == 1
+        return original.handle_request(request)
+
+    client.app.state.platform_transport = httpx.MockTransport(remote)
+    response = client.post(ROOT + "/publication-previews", json=body, headers=headers)
+    assert response.status_code == 200, response.text
+    job = response.json()
+    assert not any(f["kind"] == "report" for f in job["files"])
+    metadata = next(yaml.safe_load(f["text"]) for f in job["files"] if f["kind"] == "metadata")
+    assert "defaultVariant" not in metadata and "tuning" not in metadata
+    assert "Report" not in job["body"] and "Run ID: 5" in job["body"]
+    assert state["export_body"]["default_variant"] == ""
+    with factory() as db:
+        row = db.get(CatalogPublication, job["id"])
+        assert row.request["baseline_only"] is True
+    submitted = client.post(ROOT + f"/publications/{job['id']}/submit", headers=headers)
+    assert submitted.status_code == 202, submitted.text
+    assert submitted.json()["status"] == "queued"
+    # Submission rechecks the administrator's current reference too.
+    with factory() as db:
+        row = db.get(CatalogPublication, job["id"])
+        row.status = "failed"
+        db.commit()
+
+    def changed_reference(request):
+        if request.url.path.endswith("/tracks/demo"):
+            return httpx.Response(200, json={"board": [
+                {"run_id": 5}, {"run_id": 6, "is_reference": True},
+            ]})
+        return remote(request)
+
+    client.app.state.platform_transport = httpx.MockTransport(changed_reference)
+    rejected = client.post(ROOT + f"/publications/{job['id']}/submit", headers=headers)
+    assert rejected.status_code == (403 if public else 422)
+
+
+@pytest.mark.parametrize("endpoint", [
+    "/api/platform/api/catalog-export/preview",
+    "/api/platform/api/catalog-export/archive",
+    ROOT + "/publication-previews",
+])
+@pytest.mark.parametrize("scenario", [
+    "outside_track", "optimized", "report", "multiple", "wrong_type",
+])
+def test_baseline_only_rejects_invalid_sources(publisher, endpoint, scenario):
+    client, _, _, state, headers = publisher
+    body = track_export(publisher, html=False) | {
+        "baseline_only": True, "report_id": None, "variants": BODY["variants"],
+    }
+    if scenario == "outside_track":
+        body.pop("track_slug")
+        state["owner"] = 2
+    elif scenario == "optimized":
+        body["variants"] = [{"run_id": 5, "role": "optimized"}]
+    elif scenario == "report":
+        body["report_id"] = 4
+    elif scenario == "multiple":
+        body["variants"] = body["variants"] * 2
+    else:
+        body["baseline_only"] = "false"
+    response = client.post(endpoint, json=body, headers=headers)
+    assert response.status_code == (403 if scenario == "outside_track" else 422), response.text
+    assert "export_body" not in state
+
+
+def test_publication_freezes_exact_yaml_and_exposes_warnings_before_submit(publisher):
+    client, factory, _, state, headers = publisher
+    from test_publication_files import SCRIPT
+
+    metadata = "# Preserve metadata formatting\n" + state["export"]["files"][0]["text"]
+    script = SCRIPT.replace("id: fast", "id: base").replace("1.1.0", "1.0.0")
+    state["export"]["files"][0]["text"] = metadata
+    state["export"]["files"][1]["text"] = script
+    warnings = ["the same as the published X but for memory", "no tuning result names it"]
+    state["export"]["warnings"] = warnings
+    job = client.post(ROOT + "/publication-previews", json=BODY, headers=headers).json()
+    assert job["status"] == "preview"
+    assert job["warnings"] == warnings
+    assert job["title"] == "baseline_hub: demo on ASCEND-910B4-1 measured variants"
+    with factory() as db:
+        row = db.get(CatalogPublication, job["id"])
+        assert [file["text"] for file in row.files] == [metadata, script]
+
+
+def test_unchanged_baseline_without_variant_file_can_prepare_publication(publisher):
+    client, _, _, state, headers = publisher
+    state["export"]["variants"][0]["status"] = "unchanged"
+    state["export"]["files"] = state["export"]["files"][:1]
+    response = client.post(ROOT + "/publication-previews", json=BODY | {"baseline_only": True},
+                           headers=headers)
+    assert response.status_code == 200, response.text
+    job = response.json()
+    assert job["status"] == "preview"
+    assert all(file["kind"] != "variant" for file in job["files"])
+    assert "ASCEND-910B4-1" in job["title"]

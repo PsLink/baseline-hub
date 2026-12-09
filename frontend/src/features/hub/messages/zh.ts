@@ -22,6 +22,45 @@ export default {
     }
   },
   "baselineHub": {
+    "bfcl": {
+      "scan": "扫描 BFCL 并发", "min": "最小并发", "max": "最大并发", "points": "采样点数",
+      "scanInvalid": "并发须为 1–128 的整数，点数须为 2–16，范围内须有足够的不同整数。",
+      "scanHint": "一次部署依次测试各并发点。关闭后使用评测固定并发。每个点分别计算测试时限，请确保赛道总运行时间充足。",
+      "results": "BFCL 并发扫描", "rawTpm": "原始总 TPM", "uptime": "可用率", "caseConcurrency": "题目并发",
+      "normalizedRanking": "基于服务端点使用的全部 GPU，将总 TPM 归一化至 8 卡",
+      "rawRanking": "按整个服务端点实测的总 TPM 排名",
+      "rules": "BFCL 阈值", "rulesUnavailable": "暂无法获取评测阈值",
+      "gateHint": "BFCL 按 benchmark 定义的阈值判定。扫描并发时，选取达标点中总 TPM 最高的一档。",
+    },
+    "recipe": {
+      "method": "提交方式",
+      "command": "命令 / 参数",
+      "yaml": "Recipe YAML",
+      "importFile": "导入 YAML 文件",
+      "placeholder": "粘贴完整的 Variant、LLMService 或 Recipe YAML",
+      "hint": "支持 .yaml / .yml，最多 256 KiB。按原文提交；启动参数、环境变量、挂载和拓扑由 Recipe 定义，最终由 AutoTune 校验。",
+      "required": "请填写 Recipe YAML",
+      "tooLarge": "Recipe YAML 不能超过 256 KiB（UTF-8）",
+      "invalid": "YAML 语法错误，第 {line} 行，第 {column} 列",
+      "mapping": "请填写单个 YAML 对象，不支持数组、纯文本或多文档",
+      "fileType": "请选择 .yaml 或 .yml 文件",
+      "fileReadFailed": "文件读取失败，请重新选择或粘贴内容",
+      "source": "来源标识（可选）",
+      "sourceHint": "仅记录来源，不会根据此标识自动读取文件。",
+      "override": "替换为赛道已验证镜像",
+      "useYamlImage": "使用 YAML 中的镜像",
+      "overrideHint": "选择后会覆盖 YAML 中的镜像；留空使用 YAML 自带镜像，仍须通过赛道验证。",
+      "locked": "Recipe 提交需通过 YAML 迭代。如需命令方式，请创建新提交。",
+      "normalized": "这里是后端保存的 Recipe，原始注释和排版无法恢复。",
+      "sourceEvolution": "当前后端重投不支持更新来源标识；提交新 YAML 后，旧来源会被清空。",
+      "saved": "保存的 Recipe",
+      "copy": "复制 YAML",
+      "download": "下载 YAML",
+      "copied": "已复制 YAML",
+      "copyFailed": "复制失败，请手动选择文本复制",
+      "resources": "节点数和卡数由 Recipe 推导，提交后显示实际解析结果。",
+      "servedHint": "此处为赛道默认服务名；Recipe 显式指定的服务名会由后端保留。"
+    },
     "weights": {
       "present": "有权重",
       "absent": "没有权重",
@@ -55,7 +94,7 @@ export default {
       "empty": "暂无符合条件的赛道"
     },
     "abort": "中止",
-    "about": "赛道（track）固定了权重路径、服务名、卡型、可用镜像，以及一条 SLO 门槛（TTFT 上限和单请求 output tok/s 下限）。一次提交就是一份启动配置：平台在该卡型的空闲机器上跑一次，在门槛之内扫并发，并按「每机 8 卡归一化 TPM」排名 —— 所以 1 卡和 2 卡的提交可以放在同一个榜单里。提交可以迭代：每个版本都保留自己的一行。",
+    "about": "赛道固定模型权重、服务名、卡型、可用镜像和评测规则。平台按赛道的 benchmark 测量每次提交，并用该赛道配置的指标排名。提交可以迭代，每个版本保留自己的结果。",
     "admin": {
       "adopt": "关联符合条件的历史提交",
       "benchmark": {
